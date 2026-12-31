@@ -4,6 +4,7 @@
 //! - Tier 3: Fallback stream URL via Navidrome `/rest/download.view` (non-admin service account)
 //!   or Jellyfin `/Items/{id}/Download`.
 
+use crate::auth::subsonic_auth_params;
 use crate::config::{PathMapRule, ServerType, SidecarConfig};
 use crate::db::PendingTrack;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "wma"];
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "wma", "aiff", "aif", "wv", "ape",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedSource {
@@ -19,6 +22,7 @@ pub enum ResolvedSource {
     LocalTier2(PathBuf),
     RemoteStream {
         url: String,
+        query: Vec<(String, String)>,
         auth_header: Option<(String, String)>,
     },
 }
@@ -97,42 +101,57 @@ impl TrackResolver {
             }
         }
 
-        // Tier 2: Match local files by normalized title stem + optional artist/album path check.
+        // Tier 2: Match local files by normalized title stem, ALWAYS requiring artist or album
+        // path corroboration (even for a single hit) so generic titles like "Intro" never cross-match.
         if let Some(ref title) = track.title {
             let key = normalize_key(title);
             if let Some(candidates) = self.local_stem_index.get(&key) {
-                if candidates.len() == 1 {
-                    return Some(ResolvedSource::LocalTier2(candidates[0].clone()));
-                }
-                let artist_norm = track.artist.as_deref().map(normalize_key);
-                let album_norm = track.album.as_deref().map(normalize_key);
+                let artist_norm = track
+                    .artist
+                    .as_deref()
+                    .map(normalize_key)
+                    .filter(|s| !s.is_empty());
+                let album_norm = track
+                    .album
+                    .as_deref()
+                    .map(normalize_key)
+                    .filter(|s| !s.is_empty());
                 for cand in candidates {
                     let path_norm = normalize_key(&cand.to_string_lossy());
-                    let artist_ok = artist_norm
+                    let artist_match = artist_norm
                         .as_deref()
-                        .is_none_or(|a| !a.is_empty() && path_norm.contains(a));
-                    let album_ok = album_norm
+                        .is_some_and(|a| path_norm.contains(a));
+                    let album_match = album_norm
                         .as_deref()
-                        .is_none_or(|al| !al.is_empty() && path_norm.contains(al));
-                    if artist_ok && album_ok {
+                        .is_some_and(|al| path_norm.contains(al));
+                    let corroborated = match (&artist_norm, &album_norm) {
+                        (Some(_), Some(_)) => artist_match && album_match,
+                        (Some(_), None) => artist_match,
+                        (None, Some(_)) => album_match,
+                        (None, None) => false,
+                    };
+                    if corroborated {
                         return Some(ResolvedSource::LocalTier2(cand.clone()));
                     }
                 }
             }
         }
 
-        // Tier 3: Remote stream fallback (Navidrome service account or Jellyfin API key).
+        // Tier 3: Transcoded remote stream fallback (192 kbps MP3 so large FLACs never exceed limits
+        // and salted MD5 tokens never put plaintext passwords in URLs).
         match self.server_type {
             ServerType::Navidrome => {
                 let (Some(u), Some(p)) = (&self.navidrome_user, &self.navidrome_password) else {
                     return None;
                 };
-                let url = format!(
-                    "{}/rest/download.view?id={}&u={}&p={}&v=1.16.1&c=undertone",
-                    self.server_url, track.server_item_id, u, p
-                );
+                let url = format!("{}/rest/stream.view", self.server_url);
+                let mut query = subsonic_auth_params(u, p);
+                query.push(("id".into(), track.server_item_id.clone()));
+                query.push(("format".into(), "mp3".into()));
+                query.push(("maxBitRate".into(), "192".into()));
                 Some(ResolvedSource::RemoteStream {
                     url,
+                    query,
                     auth_header: None,
                 })
             }
@@ -140,12 +159,15 @@ impl TrackResolver {
                 if self.server_api_key.is_empty() {
                     return None;
                 }
-                let url = format!(
-                    "{}/Items/{}/Download",
-                    self.server_url, track.server_item_id
-                );
+                let url = format!("{}/Audio/{}/stream", self.server_url, track.server_item_id);
+                let query = vec![
+                    ("audioCodec".into(), "mp3".into()),
+                    ("audioBitRate".into(), "192000".into()),
+                    ("container".into(), "mp3".into()),
+                ];
                 Some(ResolvedSource::RemoteStream {
                     url,
+                    query,
                     auth_header: Some((
                         "Authorization".to_string(),
                         format!("MediaBrowser Token=\"{}\"", self.server_api_key),
@@ -268,7 +290,19 @@ mod tests {
             Some(ResolvedSource::LocalTier2(file_a))
         );
 
-        // Tier 3 remote stream fallback when track isn't on local disk
+        // Tier 2 must NOT match a track with the same title ("Midnight Drive") from a different artist
+        let wrong_artist = PendingTrack {
+            file_path: Some("/wrong/root/fakePath.mp3".into()),
+            artist: Some("OtherArtist".into()),
+            album: Some("OtherAlbum".into()),
+            ..t1.clone()
+        };
+        assert!(matches!(
+            resolver.resolve(&wrong_artist),
+            Some(ResolvedSource::RemoteStream { .. })
+        ));
+
+        // Tier 3 remote stream fallback uses transcoded stream.view + salted MD5 token (no raw p=)
         let t3 = PendingTrack {
             id: 2,
             server_item_id: "id2".into(),
@@ -277,8 +311,11 @@ mod tests {
             ..t1
         };
         match resolver.resolve(&t3) {
-            Some(ResolvedSource::RemoteStream { url, .. }) => {
-                assert!(url.contains("/rest/download.view?id=id2&u=svc"));
+            Some(ResolvedSource::RemoteStream { url, query, .. }) => {
+                assert!(url.ends_with("/rest/stream.view"));
+                assert!(query.iter().any(|(k, v)| k == "format" && v == "mp3"));
+                assert!(query.iter().any(|(k, _)| k == "t"));
+                assert!(!query.iter().any(|(k, _)| k == "p"));
             }
             other => panic!("expected RemoteStream, got {other:?}"),
         }
