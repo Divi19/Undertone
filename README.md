@@ -30,6 +30,13 @@ Open `http://<your-host>:7878` and sign in with your Navidrome or Jellyfin accou
 
 On startup, Undertone checks `Divi19/vibe-embed` for `v2/config.json`. Once `v2` is published, restarting the container automatically activates `v2`, marks existing `v1.3` embeddings as pending so they are never mixed with `v2` queries, and re-indexes your library once in the background.
 
+### Backup & Restore (`/data`)
+
+Undertone automatically writes a consistent SQLite snapshot using `VACUUM INTO` to `/data/backups/undertone-<date>.db` before every scheduled sync and retains the last 7 backups (expect roughly 7x your `undertone.db` size in `/data/backups` — about 100 MB for a 10k-song library, or ~500 MB for 50k songs).
+
+- **On-demand backup:** `POST /api/v1/admin/backup` (authenticated via your session cookie or `X-Plugin-Secret`).
+- **Restore:** Stop the container (`docker compose down`), replace `/data/undertone.db` (and remove any stale `undertone.db-wal` / `undertone.db-shm` files) with your chosen `/data/backups/undertone-*.db` file, and start the container (`docker compose up -d`). Keep `/data/session.key` if you want existing browser logins to stay valid; `/data/models/` can be excluded from off-host backups since models re-download automatically.
+
 ## Python SDK & CLI (`vibe-embed`)
 
 ```bash
