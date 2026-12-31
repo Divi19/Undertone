@@ -698,6 +698,59 @@ impl Database {
         Ok((pending, total))
     }
 
+    /// Writes a consistent point-in-time SQLite snapshot using `VACUUM INTO` to
+    /// `backups_dir/undertone-<YYYY-MM-DD-HHMMSS>.db` and prunes older backups beyond `keep_last`.
+    pub fn backup_to_dir(
+        &self,
+        backups_dir: &Path,
+        keep_last: usize,
+    ) -> Result<std::path::PathBuf> {
+        std::fs::create_dir_all(backups_dir)
+            .map_err(|e| SidecarError::Database(format!("failed to create backups dir: {e}")))?;
+        let stamp = chrono::Utc::now().format("%Y-%m-%d-%H%M%S").to_string();
+        let prefix = format!("undertone-{stamp}-");
+        let max_seq = std::fs::read_dir(backups_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|name| {
+                name.strip_prefix(&prefix)?
+                    .strip_suffix(".db")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max();
+        let next_seq = max_seq.map_or(0, |m| m + 1);
+        let target = backups_dir.join(format!("{prefix}{next_seq:03}.db"));
+        let target_str = target.to_string_lossy().to_string();
+        {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            conn.execute("VACUUM INTO ?1", params![target_str])?;
+        }
+
+        // Prune older `undertone-*.db` backups, keeping the newest `keep_last` by filename.
+        let mut entries: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(backups_dir)
+            .map_err(|e| SidecarError::Database(format!("failed to read backups dir: {e}")))?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if name.starts_with("undertone-") && name.ends_with(".db") {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_path) in entries.into_iter().skip(keep_last.max(1)) {
+            let _ = std::fs::remove_file(old_path);
+        }
+
+        Ok(target)
+    }
+
     pub fn doctor_stats(&self) -> Result<DoctorDbStats> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let total: usize = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
@@ -835,5 +888,51 @@ mod tests {
         };
         db.upsert_track(&t2_v2).unwrap();
         assert_eq!(db.pending_tracks(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn vacuum_backup_creates_valid_copy_and_retains_last_7() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("undertone.db");
+        let backups_dir = dir.path().join("backups");
+        let db = Database::open(&db_path).unwrap();
+
+        db.upsert_track(&TrackUpsert {
+            server_type: "navidrome".into(),
+            server_item_id: "b-1".into(),
+            library_id: "lib1".into(),
+            file_path: None,
+            mtime_ns: None,
+            file_size: None,
+            title: Some("Backup Song".into()),
+            artist: Some("Backup Artist".into()),
+            album: None,
+            genre: None,
+            year: None,
+            duration_sec: None,
+            bpm: Some(128.0),
+            model_version: "v1.3".into(),
+        })
+        .unwrap();
+
+        // Create 9 backups and verify only the newest 7 remain
+        let mut last_path = std::path::PathBuf::new();
+        for _ in 0..9 {
+            last_path = db.backup_to_dir(&backups_dir, 7).unwrap();
+        }
+        assert!(last_path.exists());
+
+        let mut files: Vec<String> = std::fs::read_dir(&backups_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("undertone-") && n.ends_with(".db"))
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 7, "expected 7 retained backups, got {files:?}");
+
+        // Verify the latest backup is a consistent, readable SQLite database containing our track
+        let restored = Database::open(&last_path).unwrap();
+        assert_eq!(restored.doctor_stats().unwrap().total_tracks, 1);
     }
 }
