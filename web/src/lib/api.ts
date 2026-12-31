@@ -40,6 +40,18 @@ export interface DoctorResponse {
   plugin_version: string | null;
 }
 
+export interface MetricsResponse {
+  indexed_per_hour: number;
+  errors_by_type: { error_type: string; count: number }[];
+  lookup_tiers: {
+    tier1_hits: number;
+    tier2_hits: number;
+    tier3_fallbacks: number;
+  };
+  search_latency_ms: { median: number; p95: number; samples: number };
+  embed_latency_ms: { median: number; p95: number; samples: number };
+}
+
 export interface SearchCandidate {
   track_id: number;
   server_item_id: string;
@@ -111,6 +123,7 @@ export const api = {
     }),
   logout: () => apiFetch<{ ok: boolean }>("/api/v1/auth/logout", { method: "POST" }),
   doctor: () => apiFetch<DoctorResponse>("/api/v1/doctor"),
+  metrics: () => apiFetch<MetricsResponse>("/api/v1/metrics"),
   triggerSync: () =>
     apiFetch<{
       ok: boolean;
