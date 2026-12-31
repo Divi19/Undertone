@@ -1,0 +1,32 @@
+[package]
+name = "vibe-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Undertone 1-container self-hosted music recommender sidecar for Navidrome and Jellyfin"
+
+[[bin]]
+name = "undertone"
+path = "src/main.rs"
+
+[dependencies]
+vibe-core = { path = "../vibe-core" }
+vibe-embed-ort = { path = "../vibe-embed-ort" }
+rusqlite = { version = "0.35", features = ["bundled"] }
+rusqlite_migration = "2.1"
+half = "2.5"
+hex = "0.4"
+walkdir = "2.5"
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile.workspace = true
