@@ -2,6 +2,7 @@
 //! Rust ORT embedder, lock-free vector cache, and Axum HTTP server on `:7878`.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -44,6 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cache: Arc::new(RwLock::new(None)),
         progress_tx,
         progress_rx,
+        sync_running: Arc::new(AtomicBool::new(false)),
+        last_map_count: Arc::new(AtomicUsize::new(0)),
     };
 
     if let Ok(n) = state.reload_index_cache(EMBED_DIM) {
