@@ -1,6 +1,5 @@
-//! Hugging Face model downloader & local path resolver for `Divi19/vibe-embed`.
-//!
-//! Explicitly loads the v1.3 search encoder from `v1.3/text/` (root `text/` is legacy v1.2).
+//! Hugging Face model downloader, dynamic `config.json` manifest loader (v1.3 & v2+ ready),
+//! and `parity.json` reference loader for `Divi19/vibe-embed`.
 
 use crate::{EmbedError, Result};
 use serde::{Deserialize, Serialize};
@@ -19,6 +18,7 @@ pub const TEXT_FP32_DATA_REL: &str = "v1.3/text/text_encoder.onnx.data";
 pub const TOKENIZER_REL: &str = "v1.3/text/tokenizer/tokenizer.json";
 pub const TOKENIZER_CFG_REL: &str = "v1.3/text/tokenizer/tokenizer_config.json";
 pub const MODEL_CONFIG_REL: &str = "config.json";
+pub const DEFAULT_TEXT_PROMPT: &str = "Instruct: Given a description of how a piece of music sounds or feels, or of a moment it suits, retrieve music that matches it\nQuery:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,20 +27,99 @@ pub enum ModelPrecision {
     Fp32,
 }
 
+/// Dynamic model configuration loaded from `config.json` when present (supports v1.3 and v2+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelManifest {
+    #[serde(default = "default_version")]
+    pub model_version: String,
+    #[serde(default = "default_audio_int8")]
+    pub audio_int8: String,
+    #[serde(default = "default_audio_fp32")]
+    pub audio_fp32: String,
+    #[serde(default = "default_text_int8")]
+    pub text_int8: String,
+    #[serde(default = "default_text_int8_data")]
+    pub text_int8_data: Option<String>,
+    #[serde(default = "default_text_fp32")]
+    pub text_fp32: String,
+    #[serde(default = "default_text_fp32_data")]
+    pub text_fp32_data: Option<String>,
+    #[serde(default = "default_tokenizer")]
+    pub tokenizer: String,
+    #[serde(default = "default_text_prompt")]
+    pub text_prompt: String,
+    /// When `true` (e.g. single-window audio exports), runs audio windows with batch size 1.
+    #[serde(default)]
+    pub audio_single_window: bool,
+}
+
+fn default_version() -> String {
+    DEFAULT_MODEL_VERSION.to_string()
+}
+fn default_audio_int8() -> String {
+    AUDIO_INT8_REL.to_string()
+}
+fn default_audio_fp32() -> String {
+    AUDIO_FP32_REL.to_string()
+}
+fn default_text_int8() -> String {
+    TEXT_INT8_REL.to_string()
+}
+fn default_text_int8_data() -> Option<String> {
+    Some(TEXT_INT8_DATA_REL.to_string())
+}
+fn default_text_fp32() -> String {
+    TEXT_FP32_REL.to_string()
+}
+fn default_text_fp32_data() -> Option<String> {
+    Some(TEXT_FP32_DATA_REL.to_string())
+}
+fn default_tokenizer() -> String {
+    TOKENIZER_REL.to_string()
+}
+fn default_text_prompt() -> String {
+    DEFAULT_TEXT_PROMPT.to_string()
+}
+
+impl Default for ModelManifest {
+    fn default() -> Self {
+        Self {
+            model_version: default_version(),
+            audio_int8: default_audio_int8(),
+            audio_fp32: default_audio_fp32(),
+            text_int8: default_text_int8(),
+            text_int8_data: default_text_int8_data(),
+            text_fp32: default_text_fp32(),
+            text_fp32_data: default_text_fp32_data(),
+            tokenizer: default_tokenizer(),
+            text_prompt: default_text_prompt(),
+            audio_single_window: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelPaths {
     pub cache_dir: PathBuf,
     pub repo_id: String,
     pub revision: String,
+    pub manifest: ModelManifest,
 }
 
 impl ModelPaths {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        let dir = cache_dir.into();
+        let manifest = load_local_manifest(&dir).unwrap_or_default();
         Self {
-            cache_dir: cache_dir.into(),
+            cache_dir: dir,
             repo_id: DEFAULT_HF_REPO.to_string(),
             revision: "main".to_string(),
+            manifest,
         }
+    }
+
+    pub fn model_version(&self) -> &str {
+        &self.manifest.model_version
     }
 
     pub fn local_path(&self, rel: &str) -> PathBuf {
@@ -93,20 +172,22 @@ impl ModelPaths {
 
     pub async fn ensure_audio_model(&self, precision: ModelPrecision) -> Result<PathBuf> {
         let rel = match precision {
-            ModelPrecision::Int8 => AUDIO_INT8_REL,
-            ModelPrecision::Fp32 => AUDIO_FP32_REL,
+            ModelPrecision::Int8 => &self.manifest.audio_int8,
+            ModelPrecision::Fp32 => &self.manifest.audio_fp32,
         };
         self.ensure_file(rel).await
     }
 
     pub async fn ensure_text_model(&self, precision: ModelPrecision) -> Result<(PathBuf, PathBuf)> {
         let (model_rel, data_rel) = match precision {
-            ModelPrecision::Int8 => (TEXT_INT8_REL, TEXT_INT8_DATA_REL),
-            ModelPrecision::Fp32 => (TEXT_FP32_REL, TEXT_FP32_DATA_REL),
+            ModelPrecision::Int8 => (&self.manifest.text_int8, &self.manifest.text_int8_data),
+            ModelPrecision::Fp32 => (&self.manifest.text_fp32, &self.manifest.text_fp32_data),
         };
-        self.ensure_file(data_rel).await?;
+        if let Some(d_rel) = data_rel {
+            self.ensure_file(d_rel).await?;
+        }
         let model = self.ensure_file(model_rel).await?;
-        let tok = self.ensure_file(TOKENIZER_REL).await?;
+        let tok = self.ensure_file(&self.manifest.tokenizer).await?;
         Ok((model, tok))
     }
 
@@ -118,4 +199,10 @@ impl ModelPaths {
     pub fn cache_root(&self) -> &Path {
         &self.cache_dir
     }
+}
+
+fn load_local_manifest(cache_dir: &Path) -> Option<ModelManifest> {
+    let p = cache_dir.join("undertone_model.json");
+    let raw = std::fs::read_to_string(p).ok()?;
+    serde_json::from_str(&raw).ok()
 }

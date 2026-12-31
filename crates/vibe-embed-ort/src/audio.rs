@@ -16,7 +16,7 @@ pub const CLIP_MAX_SEC: f32 = 30.0;
 pub const MAX_DECODE_SEC: u32 = 600;
 pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 pub const FFMPEG_TIMEOUT_SEC: u64 = 60;
-pub const SAFE_FORMAT_WHITELIST: &str = "mp3,flac,ogg,wav,mov,matroska,aac";
+pub const SAFE_FORMAT_WHITELIST: &str = "mp3,flac,ogg,wav,mov,matroska,aac,aiff,asf,wv,ape";
 
 /// Decodes uploaded audio bytes into 32 kHz mono `f32` samples using hardened `ffmpeg`.
 ///
@@ -35,7 +35,19 @@ pub fn decode_audio_bytes(raw_bytes: &[u8], timeout_sec: u64) -> Result<Vec<f32>
             MAX_UPLOAD_BYTES / (1024 * 1024)
         )));
     }
+    decode_audio_bytes_unbounded(raw_bytes, timeout_sec)
+}
 
+/// Decodes full-song audio bytes fetched from a trusted local media server (Tier 3 stream)
+/// without the 25 MB clip-upload cap, using the same hardened `ffmpeg` format whitelist.
+pub fn decode_audio_bytes_full(raw_bytes: &[u8], timeout_sec: u64) -> Result<Vec<f32>> {
+    if raw_bytes.is_empty() {
+        return Err(EmbedError::AudioDecode("empty remote audio stream".into()));
+    }
+    decode_audio_bytes_unbounded(raw_bytes, timeout_sec)
+}
+
+fn decode_audio_bytes_unbounded(raw_bytes: &[u8], timeout_sec: u64) -> Result<Vec<f32>> {
     match run_ffmpeg_pipe(raw_bytes, timeout_sec) {
         Ok(samples) => Ok(samples),
         Err(_) => {
