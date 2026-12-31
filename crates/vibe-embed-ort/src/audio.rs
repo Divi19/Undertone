@@ -208,8 +208,9 @@ pub fn slice_middle_clip(waveform: &[f32], sample_rate: usize) -> Result<Vec<f32
     Ok(waveform[start..start + max_samples].to_vec())
 }
 
-/// Splits a 32 kHz mono waveform into 10-second windows (`320,000` samples each),
-/// keeping a zero-padded trailing window iff it is at least 2 seconds long.
+/// Splits a 32 kHz mono waveform into non-overlapping 10-second windows (`320,000` samples),
+/// keeping a shorter trailing window at its actual length iff it is at least 2 seconds long
+/// (or if it is the only window), matching `Divi19/vibe-embed`'s exact reference `vibemodel.py`.
 pub fn split_windows(waveform: &[f32], sample_rate: usize) -> Vec<Vec<f32>> {
     let win_len = (WINDOW_SEC * sample_rate as f32).round() as usize;
     let min_tail = (WINDOW_MIN_TAIL_SEC * sample_rate as f32).round() as usize;
@@ -217,9 +218,7 @@ pub fn split_windows(waveform: &[f32], sample_rate: usize) -> Vec<Vec<f32>> {
         return Vec::new();
     }
     if waveform.len() <= win_len {
-        let mut padded = vec![0.0_f32; win_len];
-        padded[..waveform.len()].copy_from_slice(waveform);
-        return vec![padded];
+        return vec![waveform.to_vec()];
     }
 
     let mut windows = Vec::new();
@@ -230,9 +229,7 @@ pub fn split_windows(waveform: &[f32], sample_rate: usize) -> Vec<Vec<f32>> {
     }
     let rem = waveform.len() - pos;
     if rem >= min_tail {
-        let mut padded = vec![0.0_f32; win_len];
-        padded[..rem].copy_from_slice(&waveform[pos..]);
-        windows.push(padded);
+        windows.push(waveform[pos..].to_vec());
     }
     windows
 }
@@ -278,7 +275,7 @@ mod tests {
 
         let wins = split_windows(&clipped, AUDIO_SAMPLE_RATE);
         assert_eq!(wins.len(), 1);
-        assert_eq!(wins[0].len(), 10 * AUDIO_SAMPLE_RATE);
+        assert_eq!(wins[0].len(), clipped.len());
     }
 
     #[test]

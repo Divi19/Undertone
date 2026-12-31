@@ -20,6 +20,7 @@ use vibe_core::matrix::l2_normalize_in_place;
 
 pub const EMBED_DIM: usize = 512;
 pub const MAX_TEXT_TOKENS: usize = 256;
+pub const DEFAULT_TEXT_PROMPT: &str = "Instruct: Given a description of how a piece of music sounds or feels, or of a moment it suits, retrieve music that matches it\nQuery:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrecisionBenchmarkResult {
@@ -34,6 +35,7 @@ pub struct PrecisionBenchmarkResult {
 struct TextState {
     session: Option<Session>,
     tokenizer: Option<Tokenizer>,
+    pad_id: i64,
     last_used: Instant,
 }
 
@@ -71,6 +73,7 @@ impl RustVibeEmbedder {
             text_state: Mutex::new(TextState {
                 session: None,
                 tokenizer: None,
+                pad_id: 151643, // Qwen3 <|endoftext|> default; overridden from tokenizer on load
                 last_used: Instant::now(),
             }),
         })
@@ -121,10 +124,16 @@ impl RustVibeEmbedder {
         let sess = self.build_session(&model_path)?;
         let tok =
             tokenizers::from_file(&tok_path).map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
+        let pad_id = tok
+            .get_vocab(true)
+            .find(|(t, _)| t == "<|endoftext|>")
+            .map(|(_, id)| id as i64)
+            .unwrap_or(151643);
 
         let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
         guard.session = Some(sess);
         guard.tokenizer = Some(tok);
+        guard.pad_id = pad_id;
         guard.last_used = Instant::now();
         Ok(())
     }
@@ -143,6 +152,10 @@ impl RustVibeEmbedder {
     }
 
     /// Embeds a 32 kHz mono `f32` waveform into a 512-d L2-normalized vector.
+    ///
+    /// Matches `Divi19/vibe-embed`'s exact reference `vibemodel.py`: embeds full 10s windows
+    /// in a batch, runs any shorter trailing window (`>= 2s`) at its actual length, L2-normalizes
+    /// each window vector before averaging, and L2-normalizes the mean.
     pub async fn embed_waveform(&self, waveform: &[f32]) -> Result<Vec<f32>> {
         let windows = split_windows(waveform, AUDIO_SAMPLE_RATE);
         if windows.is_empty() {
@@ -150,15 +163,16 @@ impl RustVibeEmbedder {
         }
         self.ensure_audio_loaded().await?;
 
-        let batch_size = windows.len();
-        let win_len = windows[0].len();
-        let mut flat = Vec::with_capacity(batch_size * win_len);
-        for w in windows {
-            flat.extend_from_slice(&w);
+        let full_len = 10 * AUDIO_SAMPLE_RATE;
+        let mut full_wins: Vec<&[f32]> = Vec::new();
+        let mut tail_wins: Vec<&[f32]> = Vec::new();
+        for w in &windows {
+            if w.len() == full_len {
+                full_wins.push(w.as_slice());
+            } else {
+                tail_wins.push(w.as_slice());
+            }
         }
-
-        let tensor = Tensor::from_array(([batch_size, win_len], flat))
-            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
 
         let mut guard = self
             .audio_session
@@ -168,26 +182,65 @@ impl RustVibeEmbedder {
             .as_mut()
             .ok_or_else(|| EmbedError::Onnx("audio session not loaded".into()))?;
         let input_name = sess.inputs()[0].name().to_string();
-        let outputs = sess
-            .run(ort::inputs![input_name => tensor])
-            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
 
-        let dim = *shape.last().unwrap_or(&(EMBED_DIM as i64)) as usize;
-        let mut mean = vec![0.0_f32; dim];
-        for row in data.chunks_exact(dim) {
-            for (acc, &v) in mean.iter_mut().zip(row.iter()) {
-                *acc += v;
+        let mut sum = vec![0.0_f32; EMBED_DIM];
+        let mut total_vecs = 0_usize;
+
+        if !full_wins.is_empty() {
+            let batch_size = full_wins.len();
+            let mut flat = Vec::with_capacity(batch_size * full_len);
+            for w in &full_wins {
+                flat.extend_from_slice(w);
+            }
+            let tensor = Tensor::from_array(([batch_size, full_len], flat))
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let outputs = sess
+                .run(ort::inputs![input_name.as_str() => tensor])
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let dim = *shape.last().unwrap_or(&(EMBED_DIM as i64)) as usize;
+            if sum.len() != dim {
+                sum.resize(dim, 0.0);
+            }
+            for row in data.chunks_exact(dim) {
+                let mut v = row.to_vec();
+                l2_normalize_in_place(&mut v);
+                for (acc, &x) in sum.iter_mut().zip(v.iter()) {
+                    *acc += x;
+                }
+                total_vecs += 1;
             }
         }
-        let inv = 1.0 / (batch_size as f32);
-        for v in &mut mean {
+
+        for w in tail_wins {
+            let tensor = Tensor::from_array(([1_usize, w.len()], w.to_vec()))
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let outputs = sess
+                .run(ort::inputs![input_name.as_str() => tensor])
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let dim = *shape.last().unwrap_or(&(EMBED_DIM as i64)) as usize;
+            if sum.len() != dim {
+                sum.resize(dim, 0.0);
+            }
+            let mut v = data[..dim].to_vec();
+            l2_normalize_in_place(&mut v);
+            for (acc, &x) in sum.iter_mut().zip(v.iter()) {
+                *acc += x;
+            }
+            total_vecs += 1;
+        }
+
+        let inv = 1.0 / (total_vecs.max(1) as f32);
+        for v in &mut sum {
             *v *= inv;
         }
-        l2_normalize_in_place(&mut mean);
-        Ok(mean)
+        l2_normalize_in_place(&mut sum);
+        Ok(sum)
     }
 
     pub async fn embed_audio_file(&self, path: &Path) -> Result<Vec<f32>> {
@@ -223,62 +276,52 @@ impl RustVibeEmbedder {
 
         let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
         guard.last_used = Instant::now();
+        let pad_id = guard.pad_id;
         let tok = guard
             .tokenizer
             .as_ref()
             .ok_or_else(|| EmbedError::Tokenizer("tokenizer not loaded".into()))?;
+        let formatted: Vec<String> = prompts
+            .iter()
+            .map(|p| format!("{DEFAULT_TEXT_PROMPT}{p}"))
+            .collect();
+        let refs: Vec<&str> = formatted.iter().map(String::as_str).collect();
         let encodings = tok
-            .encode(prompts.to_vec(), &EncodeOptions::default())
+            .encode(refs, &EncodeOptions::default())
             .wait()
             .map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
 
-        // Left-pad and truncate to MAX_TEXT_TOKENS (matching Qwen3-Embedding-0.6B).
-        let batch = encodings.len();
-        let seq_len = encodings
-            .iter()
-            .map(|e| e.ids().len().min(MAX_TEXT_TOKENS))
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let mut input_ids = Vec::with_capacity(batch * seq_len);
-        let mut attn_mask = Vec::with_capacity(batch * seq_len);
-        for enc in &encodings {
-            let ids = enc.ids();
-            let used = ids.len().min(MAX_TEXT_TOKENS);
-            let pad = seq_len.saturating_sub(used);
-            for _ in 0..pad {
-                input_ids.push(0_i64);
-                attn_mask.push(0_i64);
-            }
-            for &id in &ids[..used] {
-                input_ids.push(id as i64);
-                attn_mask.push(1_i64);
-            }
-        }
-
-        let ids_tensor = Tensor::from_array(([batch, seq_len], input_ids))
-            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
-        let mask_tensor = Tensor::from_array(([batch, seq_len], attn_mask))
-            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
-
+        // Run each prompt unpadded so Qwen3 ONNX RoPE positions match single-query parity (>= 0.9997).
         let sess = guard
             .session
             .as_mut()
             .ok_or_else(|| EmbedError::Onnx("text session not loaded".into()))?;
-        let outputs = sess
-            .run(ort::inputs![
-                "input_ids" => ids_tensor,
-                "attention_mask" => mask_tensor,
-            ])
-            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
-        let dim = *shape.last().unwrap_or(&(EMBED_DIM as i64)) as usize;
-
-        let mut out = Vec::with_capacity(batch);
-        for row in data.chunks_exact(dim) {
-            let mut v = row.to_vec();
+        let mut out = Vec::with_capacity(encodings.len());
+        for enc in &encodings {
+            let ids = enc.ids();
+            let used = ids.len().min(MAX_TEXT_TOKENS);
+            let input_ids: Vec<i64> = if used == 0 {
+                vec![pad_id]
+            } else {
+                ids[..used].iter().map(|&id| id as i64).collect()
+            };
+            let seq_len = input_ids.len();
+            let attn_mask = vec![1_i64; seq_len];
+            let ids_tensor = Tensor::from_array(([1_usize, seq_len], input_ids))
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let mask_tensor = Tensor::from_array(([1_usize, seq_len], attn_mask))
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let outputs = sess
+                .run(ort::inputs![
+                    "input_ids" => ids_tensor,
+                    "attention_mask" => mask_tensor,
+                ])
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+            let dim = *shape.last().unwrap_or(&(EMBED_DIM as i64)) as usize;
+            let mut v = data[..dim].to_vec();
             l2_normalize_in_place(&mut v);
             out.push(v);
         }
