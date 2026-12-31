@@ -143,6 +143,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: undertone-ndp
+          path: artifacts/undertone-ndp
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
           path: artifacts
       - name: Publish GitHub Release with undertone.ndp and wheels
         uses: softprops/action-gh-release@v2
