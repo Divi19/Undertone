@@ -17,10 +17,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokenizers::{EncodeOptions, Tokenizer};
-use vibe_core::matrix::l2_normalize_in_place;
+use vibe_core::matrix::{dot, l2_normalize_in_place};
 
 pub const EMBED_DIM: usize = 512;
-pub const MAX_TEXT_TOKENS: usize = 256;
 pub const AUDIO_WINDOW_BATCH_SIZE: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,11 +134,44 @@ impl RustVibeEmbedder {
             .map(|(_, id)| id as i64)
             .unwrap_or(151643);
 
-        let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
-        guard.session = Some(sess);
-        guard.tokenizer = Some(tok);
-        guard.pad_id = pad_id;
-        guard.last_used = Instant::now();
+        {
+            let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
+            guard.session = Some(sess);
+            guard.tokenizer = Some(tok);
+            guard.pad_id = pad_id;
+            guard.last_used = Instant::now();
+        }
+
+        // Run a fast text parity self-check against parity.json when available.
+        let entries = self.models.load_text_parity_entries().await;
+        if let Some(first) = entries.first() {
+            let text_arc = Arc::clone(&self.text_state);
+            let max_tok = self.models.manifest.max_text_tokens;
+            let formatted = vec![format!(
+                "{}{}",
+                self.models.manifest.text_prompt, first.query
+            )];
+            if let Ok(Ok(vecs)) = tokio::task::spawn_blocking(move || {
+                run_text_prompts(&text_arc, &formatted, max_tok)
+            })
+            .await
+                && let Some(got) = vecs.first()
+                && got.len() == first.expected.len()
+            {
+                let mut exp = first.expected.clone();
+                l2_normalize_in_place(&mut exp);
+                let cos = dot(got, &exp);
+                if cos < 0.995 {
+                    tracing::warn!(
+                        cosine = cos,
+                        query = %first.query,
+                        "text encoder parity self-check below 0.995"
+                    );
+                } else {
+                    tracing::info!(cosine = cos, "text encoder parity.json self-check passed");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -226,9 +258,10 @@ impl RustVibeEmbedder {
 
         let text_arc = Arc::clone(&self.text_state);
         let prefix = self.models.manifest.text_prompt.clone();
+        let max_tok = self.models.manifest.max_text_tokens;
         let owned: Vec<String> = prompts.iter().map(|p| format!("{prefix}{p}")).collect();
 
-        tokio::task::spawn_blocking(move || run_text_prompts(&text_arc, &owned))
+        tokio::task::spawn_blocking(move || run_text_prompts(&text_arc, &owned, max_tok))
             .await
             .map_err(|e| EmbedError::Onnx(format!("text worker panicked: {e}")))?
     }
@@ -415,7 +448,11 @@ fn run_audio_windows(
     Ok(sum)
 }
 
-fn run_text_prompts(text_arc: &Mutex<TextState>, formatted: &[String]) -> Result<Vec<Vec<f32>>> {
+fn run_text_prompts(
+    text_arc: &Mutex<TextState>,
+    formatted: &[String],
+    max_tokens: usize,
+) -> Result<Vec<Vec<f32>>> {
     let mut guard = text_arc.lock().expect("text_state mutex poisoned");
     guard.last_used = Instant::now();
     let pad_id = guard.pad_id;
@@ -436,7 +473,7 @@ fn run_text_prompts(text_arc: &Mutex<TextState>, formatted: &[String]) -> Result
     let mut out = Vec::with_capacity(encodings.len());
     for enc in &encodings {
         let ids = enc.ids();
-        let used = ids.len().min(MAX_TEXT_TOKENS);
+        let used = ids.len().min(max_tokens.max(1));
         let input_ids: Vec<i64> = if used == 0 {
             vec![pad_id]
         } else {
