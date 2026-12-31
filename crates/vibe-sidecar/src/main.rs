@@ -56,6 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         progress_rx,
         sync_running: Arc::new(AtomicBool::new(false)),
         last_map_count: Arc::new(AtomicUsize::new(0)),
+        last_plugin_version: Arc::new(RwLock::new(None)),
     };
 
     let active_ver = state.active_model_version();
