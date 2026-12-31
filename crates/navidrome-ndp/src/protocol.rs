@@ -103,6 +103,29 @@ pub struct SchedulerCallbackRequest {
     pub is_recurring: bool,
 }
 
+/// Chunked background task payload executed by `nd_task_execute` so every WASM call
+/// finishes well within Navidrome's 30-second default plugin timeout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SyncTask {
+    SyncUserSongs {
+        username: String,
+        offset: usize,
+        default_lib: String,
+        #[serde(default)]
+        seen_libs: Vec<String>,
+    },
+    SyncUserScrobbles {
+        username: String,
+        offset: i32,
+        library_ids: Vec<String>,
+    },
+    TriggerSidecarIndex,
+    WriteUserPlaylists {
+        username: String,
+    },
+}
+
 fn default_count() -> usize {
     20
 }

@@ -38,6 +38,8 @@ unsafe extern "C" {
     fn subsonicapi_call(input: u64) -> u64;
     fn scheduler_scheduleonetime(input: u64) -> u64;
     fn scheduler_schedulerecurring(input: u64) -> u64;
+    fn task_createqueue(input: u64) -> u64;
+    fn task_enqueue(input: u64) -> u64;
 }
 
 // --- config ---
@@ -363,4 +365,72 @@ pub fn schedule_recurring(
         return Err(Error::msg(err));
     }
     Ok(resp.new_schedule_id)
+}
+
+// --- taskqueue ---
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueConfig {
+    pub concurrency: i32,
+    pub max_retries: i32,
+    pub backoff_ms: i64,
+    pub delay_ms: i64,
+    pub retention_ms: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskCreateQueueReq<'a> {
+    name: &'a str,
+    config: QueueConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskCreateQueueResp {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskEnqueueReq<'a> {
+    queue_name: &'a str,
+    #[serde(with = "base64_bytes")]
+    payload: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskEnqueueResp {
+    #[serde(default)]
+    result: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+pub fn task_create_queue(name: &str, config: QueueConfig) -> Result<(), Error> {
+    let resp: TaskCreateQueueResp =
+        unsafe { host_call(task_createqueue, &TaskCreateQueueReq { name, config }) }?;
+    if let Some(err) = resp.error {
+        return Err(Error::msg(err));
+    }
+    Ok(())
+}
+
+pub fn task_enqueue_bytes(queue_name: &str, payload: Vec<u8>) -> Result<String, Error> {
+    let resp: TaskEnqueueResp = unsafe {
+        host_call(
+            task_enqueue,
+            &TaskEnqueueReq {
+                queue_name,
+                payload,
+            },
+        )
+    }?;
+    if let Some(err) = resp.error {
+        return Err(Error::msg(err));
+    }
+    Ok(resp.result)
 }

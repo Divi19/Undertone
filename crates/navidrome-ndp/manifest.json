@@ -20,26 +20,37 @@
     "scheduler": {
       "reason": "Run scheduled daily library sync and Vibe Mix playlist refreshes."
     },
+    "taskqueue": {
+      "reason": "Chunk per-user sync and playlist writes into fast background tasks within Navidrome's 30-second plugin call timeout."
+    },
     "http": {
       "reason": "Communicate with the local Undertone sidecar container.",
       "requiredHosts": ["*"]
     }
   },
   "config": {
-    "sidecar_url": {
-      "type": "string",
-      "default": "http://undertone:7878",
-      "description": "Base URL of the Undertone sidecar."
-    },
-    "plugin_secret": {
-      "type": "string",
-      "default": "",
-      "description": "Shared secret matching SERVER_API_KEY in the Undertone sidecar."
-    },
-    "sync_cron": {
-      "type": "string",
-      "default": "0 4 * * *",
-      "description": "Cron schedule for syncing scrobbles and refreshing Vibe Mixes."
+    "schema": {
+      "type": "object",
+      "properties": {
+        "sidecar_url": {
+          "type": "string",
+          "title": "Undertone Sidecar URL",
+          "default": "http://undertone:7878",
+          "description": "Base URL of the Undertone sidecar."
+        },
+        "plugin_secret": {
+          "type": "string",
+          "title": "Shared Plugin Secret",
+          "default": "",
+          "description": "Shared secret matching SERVER_API_KEY in the Undertone sidecar."
+        },
+        "sync_cron": {
+          "type": "string",
+          "title": "Sync Cron Schedule",
+          "default": "0 4 * * *",
+          "description": "Cron schedule for syncing scrobbles and refreshing Vibe Mixes."
+        }
+      }
     }
   }
 }
