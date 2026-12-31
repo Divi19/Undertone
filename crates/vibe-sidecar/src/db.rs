@@ -571,13 +571,14 @@ impl Database {
         Ok(rows)
     }
 
-    /// Marks all tracks embedded with a different `model_version` as `'pending'` so an upgrade
-    /// (e.g. `v1.3` -> `v2`) immediately queues a clean one-time re-index.
+    /// Marks all tracks embedded with a different `model_version` as `'pending'` and clears
+    /// their stale `embedding` BLOB so any transient failure during the re-index is automatically
+    /// retried on the next sync via `upsert_track`'s `embedding IS NULL` check.
     pub fn mark_stale_model_versions_pending(&self, active_model_version: &str) -> Result<usize> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let n = conn.execute(
             "UPDATE tracks
-             SET embed_status = 'pending', model_version = ?1
+             SET embed_status = 'pending', embedding = NULL, model_version = ?1
              WHERE model_version != ?1",
             params![active_model_version],
         )?;
@@ -787,5 +788,27 @@ mod tests {
             db.get_user_libraries("alice").unwrap(),
             vec!["lib-a".to_string(), "lib-b".to_string()]
         );
+
+        // Stale model bump clears embedding BLOB so a failed re-index retries on next sync
+        let t2 = TrackUpsert {
+            server_item_id: "song-2".into(),
+            model_version: "v1.3".into(),
+            ..t.clone()
+        };
+        let id2 = db.upsert_track(&t2).unwrap();
+        db.save_embedding(id2, &[0.0, 1.0, 0.0, 0.0], "v1.3", 1700000001)
+            .unwrap();
+        assert_eq!(db.mark_stale_model_versions_pending("v2").unwrap(), 2);
+        db.mark_embed_error(id2, "transient stream timeout")
+            .unwrap();
+        assert_eq!(db.pending_tracks(10).unwrap().len(), 1); // only song-1 pending
+
+        // Next sync upsert sees `embedding IS NULL` and re-queues song-2 automatically
+        let t2_v2 = TrackUpsert {
+            model_version: "v2".into(),
+            ..t2
+        };
+        db.upsert_track(&t2_v2).unwrap();
+        assert_eq!(db.pending_tracks(10).unwrap().len(), 2);
     }
 }
