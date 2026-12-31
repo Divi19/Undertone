@@ -1,0 +1,37 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "vibe-embed"
+version = "1.0.0"
+description = "CPU-only text-to-music retrieval, recommendation, and steerable playlist SDK powered by vibe-embed and Undertone's Rust core"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Divieleisch Ranjan", email = "DivieleischRanjan19052005@gmail.com" }]
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "onnxruntime>=1.18",
+    "tokenizers>=0.19",
+    "huggingface-hub>=0.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "scipy>=1.11",
+]
+eval = [
+    "scipy>=1.11",
+    "pandas>=2.0",
+]
+
+[project.scripts]
+vibe = "vibe_embed.cli:main"
+
+[tool.maturin]
+manifest-path = "crates/vibe-py/Cargo.toml"
+python-source = "python"
+module-name = "vibe_embed._core"
+features = ["pyo3/extension-module"]

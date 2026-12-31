@@ -1,0 +1,16 @@
+[package]
+name = "vibe-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PyO3 abi3 Python bindings for Undertone's pure-Rust vibe-core engine"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+vibe-core = { path = "../vibe-core" }
+pyo3 = { version = "0.24", features = ["abi3-py39"] }
