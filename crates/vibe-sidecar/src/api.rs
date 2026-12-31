@@ -902,6 +902,10 @@ async fn proxy_media(
             let url = format!("{}/rest/{endpoint}", state.config.server_url);
             let mut params = subsonic_auth_params(u, p);
             params.push(("id".into(), track.server_item_id.clone()));
+            if !is_cover {
+                params.push(("format".into(), "mp3".into()));
+                params.push(("maxBitRate".into(), "192".into()));
+            }
             state.http.get(&url).query(&params)
         }
         ServerType::Jellyfin => {
@@ -912,7 +916,7 @@ async fn proxy_media(
                 )
             } else {
                 format!(
-                    "{}/Audio/{}/stream?static=true",
+                    "{}/Audio/{}/stream?audioCodec=mp3&audioBitRate=192000&container=mp3",
                     state.config.server_url, track.server_item_id
                 )
             };
@@ -929,9 +933,12 @@ async fn proxy_media(
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .cloned()
-                .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
-            let bytes = upstream.bytes().await.unwrap_or_default();
-            let mut resp = Response::new(Body::from(bytes));
+                .unwrap_or_else(|| {
+                    HeaderValue::from_static(if is_cover { "image/jpeg" } else { "audio/mpeg" })
+                });
+            // Stream response chunks directly to client without buffering full audio files in RAM.
+            let body = Body::from_stream(upstream.bytes_stream());
+            let mut resp = Response::new(body);
             resp.headers_mut()
                 .insert(header::CONTENT_TYPE, content_type);
             resp

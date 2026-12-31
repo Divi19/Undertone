@@ -324,7 +324,10 @@ mod wasm_exports {
                             && let Some(new_id) = parse_created_playlist_id(&resp_json)
                         {
                             let tag_q = build_tag_playlist_query(&username, &new_id);
-                            let _ = host::subsonic_call(&format!("updatePlaylist?{tag_q}&f=json"));
+                            let tag_uri = format!("updatePlaylist?{tag_q}&f=json");
+                            if host::subsonic_call(&tag_uri).is_err() {
+                                let _ = host::subsonic_call(&tag_uri);
+                            }
                         }
                         written += 1;
                     }
