@@ -34,6 +34,10 @@ export interface DoctorResponse {
   local_path_match_rate_pct: number;
   user_libraries: string[];
   model_version: string;
+  sidecar_version: string;
+  api_version: number;
+  min_plugin_api: number;
+  plugin_version: string | null;
 }
 
 export interface SearchCandidate {
