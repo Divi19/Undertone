@@ -1,9 +1,11 @@
-//! Hugging Face model downloader, real `config.json` manifest loader (v1.3 & v2+ ready),
-//! 404-tolerant external `.onnx.data` support, and `parity.json` reference loader for `Divi19/vibe-embed`.
+//! Hugging Face model downloader, exact `v2/config.json` & `v1.3` manifest loader,
+//! 404-tolerant external `.onnx.data` support, and `parity.json` reference loader
+//! (`texts: [{ query, input_ids, vector, vector_full }]`) for `Divi19/vibe-embed`.
 
 use crate::{EmbedError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use tokio::io::AsyncWriteExt;
 
 pub const DEFAULT_HF_REPO: &str = "Divi19/vibe-embed";
@@ -27,8 +29,8 @@ pub enum ModelPrecision {
     Fp32,
 }
 
-/// Dynamic model configuration loaded from HF `config.json` (`v2/config.json`, `v1.3/config.json`,
-/// or `config.json`), falling back cleanly to verified `v1.3` defaults.
+/// Dynamic model configuration loaded from HF `v2/config.json` when published,
+/// falling back cleanly to verified `v1.3` defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelManifest {
     #[serde(default = "default_version")]
@@ -53,7 +55,7 @@ pub struct ModelManifest {
     pub text_prompt: String,
     #[serde(default = "default_max_tokens")]
     pub max_text_tokens: usize,
-    /// When `true` (e.g. `input_shape: [1, 320000]`), runs audio windows with batch size 1.
+    /// When `true` (`audio.input_shape` starts with `"[1,"`), runs audio windows with batch size 1.
     #[serde(default)]
     pub audio_single_window: bool,
 }
@@ -112,89 +114,120 @@ impl Default for ModelManifest {
 }
 
 impl ModelManifest {
-    /// Parses a real Hugging Face `v2/config.json` (or `v1.3/config.json`) document.
-    ///
-    /// Reads `version`/`model_version`, `audio.files.{int8,fp32}`, `audio.input_shape`,
-    /// `text.files.{int8,fp32,tokenizer}`, `text.prompt` / `prompt`, and `text.max_length` / `max_length`.
-    pub fn from_hf_config_json(raw: &str, prefix_dir: &str) -> Result<Self> {
+    /// Parses the exact Hugging Face `v2/config.json` release format:
+    /// - `version`: `"v2"`
+    /// - `audio.files["8-bit"]` (nullable -> falls back to `audio.files["full"]`), under `<prefix>/audio/<name>`
+    /// - `audio.input_shape`: string starting with `"[1,"` -> `audio_single_window = true`
+    /// - `text.files["8-bit"]` & `text.files["full"]`, under `<prefix>/text/<name>` (+ optional `.data`)
+    /// - `tokenizer`: always `<prefix>/text/tokenizer/tokenizer.json`
+    /// - `text.prompt` (may be empty `""`) and `text.max_tokens`
+    /// - `parity_file`: `<prefix>/parity.json`
+    pub fn from_hf_v2_config_json(raw: &str, prefix_dir: &str) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_str(raw)
-            .map_err(|e| EmbedError::ModelDownload(format!("invalid config.json: {e}")))?;
-        let mut m = Self::default();
-        let join_prefix = |rel: &str| -> String {
-            if prefix_dir.is_empty() || rel.starts_with(prefix_dir) || rel.contains('/') {
-                rel.to_string()
+            .map_err(|e| EmbedError::ModelDownload(format!("invalid v2 config.json: {e}")))?;
+
+        let prefix = prefix_dir.trim_end_matches('/');
+        let version = v
+            .get("version")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| EmbedError::ModelDownload("v2 config.json missing `version`".into()))?
+            .to_string();
+
+        let audio = v
+            .get("audio")
+            .ok_or_else(|| EmbedError::ModelDownload("v2 config.json missing `audio`".into()))?;
+        let audio_files = audio.get("files").ok_or_else(|| {
+            EmbedError::ModelDownload("v2 config.json missing `audio.files`".into())
+        })?;
+
+        let audio_full_name = audio_files
+            .get("full")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EmbedError::ModelDownload("v2 config.json missing `audio.files.full`".into())
+            })?;
+        // `audio.files["8-bit"]` can be null; fall back to `audio.files["full"]`.
+        let audio_8bit_name = audio_files
+            .get("8-bit")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(audio_full_name);
+
+        let join_sub = |subdir: &str, name: &str| -> String {
+            if name.contains('/') {
+                name.to_string()
+            } else if prefix.is_empty() {
+                format!("{subdir}/{name}")
             } else {
-                format!("{}/{}", prefix_dir.trim_end_matches('/'), rel)
+                format!("{prefix}/{subdir}/{name}")
             }
         };
 
-        if let Some(ver) = v
-            .get("model_version")
-            .or_else(|| v.get("version"))
+        let audio_single_window = audio
+            .get("input_shape")
             .and_then(|x| x.as_str())
-        {
-            m.model_version = ver.to_string();
-        }
-        if let Some(audio) = v.get("audio") {
-            if let Some(files) = audio.get("files") {
-                if let Some(p) = files.get("int8").and_then(|x| x.as_str()) {
-                    m.audio_int8 = join_prefix(p);
-                }
-                if let Some(p) = files.get("fp32").and_then(|x| x.as_str()) {
-                    m.audio_fp32 = join_prefix(p);
-                }
-            }
-            if let Some(shape) = audio.get("input_shape").and_then(|x| x.as_array())
-                && shape.first().and_then(|x| x.as_i64()) == Some(1)
-            {
-                m.audio_single_window = true;
-            }
-        }
-        if let Some(text) = v.get("text") {
-            if let Some(files) = text.get("files") {
-                if let Some(p) = files.get("int8").and_then(|x| x.as_str()) {
-                    let full = join_prefix(p);
-                    m.text_int8_data = Some(format!("{full}.data"));
-                    m.text_int8 = full;
-                }
-                if let Some(p) = files.get("fp32").and_then(|x| x.as_str()) {
-                    let full = join_prefix(p);
-                    m.text_fp32_data = Some(format!("{full}.data"));
-                    m.text_fp32 = full;
-                }
-                if let Some(p) = files.get("tokenizer").and_then(|x| x.as_str()) {
-                    m.tokenizer = join_prefix(p);
-                }
-            }
-            if let Some(prompt) = text
-                .get("prompt")
-                .or_else(|| text.get("text_prompt"))
-                .and_then(|x| x.as_str())
-            {
-                m.text_prompt = prompt.to_string();
-            }
-            if let Some(max_len) = text
-                .get("max_length")
-                .or_else(|| text.get("max_tokens"))
-                .and_then(|x| x.as_u64())
-            {
-                m.max_text_tokens = max_len as usize;
-            }
-        }
-        if let Some(prompt) = v
+            .is_some_and(|s| s.trim_start().starts_with("[1,"));
+
+        let text = v
+            .get("text")
+            .ok_or_else(|| EmbedError::ModelDownload("v2 config.json missing `text`".into()))?;
+        let text_files = text.get("files").ok_or_else(|| {
+            EmbedError::ModelDownload("v2 config.json missing `text.files`".into())
+        })?;
+
+        let text_full_name = text_files
+            .get("full")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EmbedError::ModelDownload("v2 config.json missing `text.files.full`".into())
+            })?;
+        let text_8bit_name = text_files
+            .get("8-bit")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(text_full_name);
+
+        let text_int8 = join_sub("text", text_8bit_name);
+        let text_fp32 = join_sub("text", text_full_name);
+        let tokenizer = if prefix.is_empty() {
+            "text/tokenizer/tokenizer.json".to_string()
+        } else {
+            format!("{prefix}/text/tokenizer/tokenizer.json")
+        };
+        let parity_file = if prefix.is_empty() {
+            Some("parity.json".to_string())
+        } else {
+            Some(format!("{prefix}/parity.json"))
+        };
+
+        // `text.prompt` may be an explicit empty string `""` — preserve it verbatim.
+        let text_prompt = text
             .get("prompt")
-            .or_else(|| v.get("text_prompt"))
             .and_then(|x| x.as_str())
-        {
-            m.text_prompt = prompt.to_string();
-        }
-        if let Some(max_len) = v.get("max_length").and_then(|x| x.as_u64()) {
-            m.max_text_tokens = max_len as usize;
-        }
-        if !prefix_dir.is_empty() {
-            m.parity_file = Some(format!("{}/parity.json", prefix_dir.trim_end_matches('/')));
-        }
-        Ok(m)
+            .unwrap_or("")
+            .to_string();
+        let max_text_tokens = text
+            .get("max_tokens")
+            .and_then(|x| x.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_TEXT_TOKENS);
+
+        Ok(Self {
+            model_version: version,
+            audio_int8: join_sub("audio", audio_8bit_name),
+            audio_fp32: join_sub("audio", audio_full_name),
+            text_int8_data: Some(format!("{text_int8}.data")),
+            text_int8,
+            text_fp32_data: Some(format!("{text_fp32}.data")),
+            text_fp32,
+            tokenizer,
+            parity_file,
+            text_prompt,
+            max_text_tokens,
+            audio_single_window,
+        })
     }
 }
 
@@ -205,39 +238,45 @@ pub struct TextParityEntry {
     pub expected: Vec<f32>,
 }
 
-/// Parses text parity reference vectors from `v1.3/parity.json` or `v2/parity.json`.
-pub fn parse_text_parity_json(raw: &str) -> Vec<TextParityEntry> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    // Support `{"text": {"queries": [...], "embeddings": [[...]]}}` or `{"queries": [{"query": ..., "embedding": [...]}]}`
-    if let Some(text_obj) = v.get("text")
-        && let (Some(qs), Some(embs)) = (
-            text_obj.get("queries").and_then(|x| x.as_array()),
-            text_obj
-                .get("embeddings")
-                .or_else(|| text_obj.get("int8"))
-                .or_else(|| text_obj.get("fp32"))
-                .and_then(|x| x.as_array()),
-        )
-    {
-        for (q, e) in qs.iter().zip(embs.iter()) {
-            if let (Some(q_str), Some(arr)) = (q.as_str(), e.as_array()) {
-                let vec: Vec<f32> = arr
-                    .iter()
-                    .filter_map(|n| n.as_f64().map(|f| f as f32))
-                    .collect();
-                if !vec.is_empty() {
-                    out.push(TextParityEntry {
-                        query: q_str.to_string(),
-                        expected: vec,
-                    });
-                }
+/// Parses text parity reference vectors from `v1.3/parity.json` or `v2/parity.json`:
+/// `{"texts": [{"query": "...", "vector": [...], "vector_full": [...]}]}`.
+///
+/// Uses `vector` for `ModelPrecision::Int8` and `vector_full` (falling back to `vector`)
+/// for `ModelPrecision::Fp32`.
+pub fn parse_text_parity_json(
+    raw: &str,
+    precision: ModelPrecision,
+) -> Result<Vec<TextParityEntry>> {
+    let v: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| EmbedError::ModelDownload(format!("invalid parity.json: {e}")))?;
+    let texts = v
+        .get("texts")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| EmbedError::ModelDownload("parity.json missing `texts` array".into()))?;
+
+    let mut out = Vec::with_capacity(texts.len());
+    for item in texts {
+        let Some(query) = item.get("query").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let vec_val = match precision {
+            ModelPrecision::Int8 => item.get("vector"),
+            ModelPrecision::Fp32 => item.get("vector_full").or_else(|| item.get("vector")),
+        };
+        if let Some(arr) = vec_val.and_then(|x| x.as_array()) {
+            let expected: Vec<f32> = arr
+                .iter()
+                .filter_map(|n| n.as_f64().map(|f| f as f32))
+                .collect();
+            if !expected.is_empty() {
+                out.push(TextParityEntry {
+                    query: query.to_string(),
+                    expected,
+                });
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -245,23 +284,58 @@ pub struct ModelPaths {
     pub cache_dir: PathBuf,
     pub repo_id: String,
     pub revision: String,
-    pub manifest: ModelManifest,
+    manifest: Arc<RwLock<ModelManifest>>,
+    hf_resolved: Arc<RwLock<bool>>,
 }
 
 impl ModelPaths {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         let dir = cache_dir.into();
-        let manifest = load_local_manifest(&dir).unwrap_or_default();
+        let manifest = load_local_v2_manifest(&dir).unwrap_or_default();
         Self {
             cache_dir: dir,
             repo_id: DEFAULT_HF_REPO.to_string(),
             revision: "main".to_string(),
-            manifest,
+            manifest: Arc::new(RwLock::new(manifest)),
+            hf_resolved: Arc::new(RwLock::new(false)),
         }
     }
 
-    pub fn model_version(&self) -> &str {
-        &self.manifest.model_version
+    pub fn manifest(&self) -> ModelManifest {
+        self.manifest
+            .read()
+            .expect("manifest lock poisoned")
+            .clone()
+    }
+
+    pub fn model_version(&self) -> String {
+        self.manifest
+            .read()
+            .expect("manifest lock poisoned")
+            .model_version
+            .clone()
+    }
+
+    /// Probes Hugging Face for `v2/config.json` once; if present, switches to the v2 manifest,
+    /// otherwise cleanly stays on `v1.3` defaults.
+    pub async fn ensure_manifest_resolved(&self) -> Result<()> {
+        if *self.hf_resolved.read().expect("hf_resolved lock poisoned") {
+            return Ok(());
+        }
+        if let Some(path) = self.ensure_optional_file("v2/config.json").await? {
+            let raw = tokio::fs::read_to_string(&path).await?;
+            let parsed = ModelManifest::from_hf_v2_config_json(&raw, "v2")?;
+            tracing::info!(
+                version = %parsed.model_version,
+                audio_int8 = %parsed.audio_int8,
+                text_int8 = %parsed.text_int8,
+                single_window = parsed.audio_single_window,
+                "loaded v2/config.json manifest from Hugging Face"
+            );
+            *self.manifest.write().expect("manifest lock poisoned") = parsed;
+        }
+        *self.hf_resolved.write().expect("hf_resolved lock poisoned") = true;
+        Ok(())
     }
 
     pub fn local_path(&self, rel: &str) -> PathBuf {
@@ -308,8 +382,7 @@ impl ModelPaths {
         Ok(dest)
     }
 
-    /// Downloads `rel` if present on Hugging Face; returns `Ok(None)` on HTTP 404
-    /// (used for optional external `.onnx.data` files and `parity.json`).
+    /// Downloads `rel` if present on Hugging Face; returns `Ok(None)` on HTTP 404.
     pub async fn ensure_optional_file(&self, rel: &str) -> Result<Option<PathBuf>> {
         match self.ensure_file(rel).await {
             Ok(p) => Ok(Some(p)),
@@ -319,38 +392,44 @@ impl ModelPaths {
     }
 
     pub async fn ensure_audio_model(&self, precision: ModelPrecision) -> Result<PathBuf> {
+        self.ensure_manifest_resolved().await?;
+        let m = self.manifest();
         let rel = match precision {
-            ModelPrecision::Int8 => &self.manifest.audio_int8,
-            ModelPrecision::Fp32 => &self.manifest.audio_fp32,
+            ModelPrecision::Int8 => m.audio_int8,
+            ModelPrecision::Fp32 => m.audio_fp32,
         };
-        self.ensure_file(rel).await
+        self.ensure_file(&rel).await
     }
 
     pub async fn ensure_text_model(&self, precision: ModelPrecision) -> Result<(PathBuf, PathBuf)> {
+        self.ensure_manifest_resolved().await?;
+        let m = self.manifest();
         let (model_rel, data_rel) = match precision {
-            ModelPrecision::Int8 => (&self.manifest.text_int8, &self.manifest.text_int8_data),
-            ModelPrecision::Fp32 => (&self.manifest.text_fp32, &self.manifest.text_fp32_data),
+            ModelPrecision::Int8 => (m.text_int8, m.text_int8_data),
+            ModelPrecision::Fp32 => (m.text_fp32, m.text_fp32_data),
         };
-        // External `.onnx.data` may or may not exist depending on model version (v1.3 vs v2).
+        // External `.onnx.data` is optional (present for large models, absent for small ones).
         if let Some(d_rel) = data_rel {
-            let _ = self.ensure_optional_file(d_rel).await?;
+            let _ = self.ensure_optional_file(&d_rel).await?;
         }
-        let model = self.ensure_file(model_rel).await?;
-        let tok = self.ensure_file(&self.manifest.tokenizer).await?;
+        let model = self.ensure_file(&model_rel).await?;
+        let tok = self.ensure_file(&m.tokenizer).await?;
         Ok((model, tok))
     }
 
-    pub async fn load_text_parity_entries(&self) -> Vec<TextParityEntry> {
-        let Some(ref rel) = self.manifest.parity_file else {
-            return Vec::new();
+    pub async fn load_text_parity_entries(
+        &self,
+        precision: ModelPrecision,
+    ) -> Result<Vec<TextParityEntry>> {
+        let m = self.manifest();
+        let Some(rel) = m.parity_file else {
+            return Ok(Vec::new());
         };
-        let Ok(Some(path)) = self.ensure_optional_file(rel).await else {
-            return Vec::new();
+        let Some(path) = self.ensure_optional_file(&rel).await? else {
+            return Ok(Vec::new());
         };
-        let Ok(raw) = tokio::fs::read_to_string(path).await else {
-            return Vec::new();
-        };
-        parse_text_parity_json(&raw)
+        let raw = tokio::fs::read_to_string(path).await?;
+        parse_text_parity_json(&raw, precision)
     }
 
     pub fn has_local_file(&self, rel: &str) -> bool {
@@ -363,20 +442,10 @@ impl ModelPaths {
     }
 }
 
-fn load_local_manifest(cache_dir: &Path) -> Option<ModelManifest> {
-    for (rel, prefix) in [
-        ("v2/config.json", "v2"),
-        ("v1.3/config.json", "v1.3"),
-        ("config.json", ""),
-    ] {
-        let p = cache_dir.join(rel);
-        if let Ok(raw) = std::fs::read_to_string(&p)
-            && let Ok(m) = ModelManifest::from_hf_config_json(&raw, prefix)
-        {
-            return Some(m);
-        }
-    }
-    None
+fn load_local_v2_manifest(cache_dir: &Path) -> Option<ModelManifest> {
+    let p = cache_dir.join("v2/config.json");
+    let raw = std::fs::read_to_string(p).ok()?;
+    ModelManifest::from_hf_v2_config_json(&raw, "v2").ok()
 }
 
 #[cfg(test)]
@@ -384,31 +453,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_real_v2_hf_config_json() {
-        let raw = r#"{
-            "version": "v2.0",
+    fn parses_real_v2_config_sample_and_null_8bit_single_window() {
+        // Exact structure from v2_config_sample.json
+        let sample = r#"{
+            "version": "v2",
+            "dim": 512,
             "audio": {
-                "input_shape": [1, 320000],
+                "input_shape": "[windows, samples]",
                 "files": {
-                    "int8": "v2/audio/audio_encoder_int8.onnx",
-                    "fp32": "v2/audio/audio_encoder.onnx"
+                    "full": "audio_encoder.onnx",
+                    "8-bit": "audio_encoder_int8.onnx"
                 }
             },
             "text": {
-                "prompt": "Instruct: Find matching music\nQuery:",
-                "max_length": 192,
+                "prompt": "query: ",
+                "max_tokens": 192,
                 "files": {
-                    "int8": "v2/text/text_encoder_int8.onnx",
-                    "fp32": "v2/text/text_encoder.onnx",
-                    "tokenizer": "v2/text/tokenizer/tokenizer.json"
+                    "8-bit": "text_encoder_int8.onnx",
+                    "full": "text_encoder.onnx"
                 }
             }
         }"#;
-        let m = ModelManifest::from_hf_config_json(raw, "v2").unwrap();
-        assert_eq!(m.model_version, "v2.0");
-        assert!(m.audio_single_window);
-        assert_eq!(m.max_text_tokens, 192);
+        let m = ModelManifest::from_hf_v2_config_json(sample, "v2").unwrap();
+        assert_eq!(m.model_version, "v2");
+        assert!(!m.audio_single_window);
         assert_eq!(m.audio_int8, "v2/audio/audio_encoder_int8.onnx");
+        assert_eq!(m.audio_fp32, "v2/audio/audio_encoder.onnx");
         assert_eq!(m.text_int8, "v2/text/text_encoder_int8.onnx");
         assert_eq!(
             m.text_int8_data.as_deref(),
@@ -416,5 +486,47 @@ mod tests {
         );
         assert_eq!(m.tokenizer, "v2/text/tokenizer/tokenizer.json");
         assert_eq!(m.parity_file.as_deref(), Some("v2/parity.json"));
+        assert_eq!(m.text_prompt, "query: ");
+        assert_eq!(m.max_text_tokens, 192);
+
+        // Edge cases: audio 8-bit is null, single-window string, empty prompt ""
+        let single_win = r#"{
+            "version": "v2",
+            "audio": {
+                "input_shape": "[1, samples] (one window at a time)",
+                "files": { "full": "audio_encoder.onnx", "8-bit": null }
+            },
+            "text": {
+                "prompt": "",
+                "max_tokens": 128,
+                "files": { "8-bit": "text_encoder_int8.onnx", "full": "text_encoder.onnx" }
+            }
+        }"#;
+        let m2 = ModelManifest::from_hf_v2_config_json(single_win, "v2").unwrap();
+        assert!(m2.audio_single_window);
+        assert_eq!(m2.audio_int8, "v2/audio/audio_encoder.onnx");
+        assert_eq!(m2.text_prompt, "");
+        assert_eq!(m2.max_text_tokens, 128);
+    }
+
+    #[test]
+    fn parses_real_v13_and_v2_parity_json_schema() {
+        let raw = r#"{
+            "texts": [
+                {
+                    "query": "rainy night synthwave",
+                    "input_ids": [1, 2, 3],
+                    "vector": [0.6, 0.8],
+                    "vector_full": [0.8, 0.6]
+                }
+            ]
+        }"#;
+        let int8_entries = parse_text_parity_json(raw, ModelPrecision::Int8).unwrap();
+        assert_eq!(int8_entries.len(), 1);
+        assert_eq!(int8_entries[0].query, "rainy night synthwave");
+        assert_eq!(int8_entries[0].expected, vec![0.6, 0.8]);
+
+        let fp32_entries = parse_text_parity_json(raw, ModelPrecision::Fp32).unwrap();
+        assert_eq!(fp32_entries[0].expected, vec![0.8, 0.6]);
     }
 }

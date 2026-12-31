@@ -79,7 +79,7 @@ impl RustVibeEmbedder {
         })
     }
 
-    pub fn model_version(&self) -> &str {
+    pub fn model_version(&self) -> String {
         self.models.model_version()
     }
 
@@ -142,35 +142,67 @@ impl RustVibeEmbedder {
             guard.last_used = Instant::now();
         }
 
-        // Run a fast text parity self-check against parity.json when available.
-        let entries = self.models.load_text_parity_entries().await;
-        if let Some(first) = entries.first() {
+        // Strict self-check against ALL reference queries in parity.json.
+        // Refuses to load the text encoder if any cosine falls below 0.98 (8-bit) or 0.995 (full).
+        let min_cos = match self.text_precision {
+            ModelPrecision::Int8 => 0.98_f32,
+            ModelPrecision::Fp32 => 0.995_f32,
+        };
+        let entries = self
+            .models
+            .load_text_parity_entries(self.text_precision)
+            .await?;
+        if !entries.is_empty() {
+            let manifest = self.models.manifest();
+            let formatted: Vec<String> = entries
+                .iter()
+                .map(|e| format!("{}{}", manifest.text_prompt, e.query))
+                .collect();
             let text_arc = Arc::clone(&self.text_state);
-            let max_tok = self.models.manifest.max_text_tokens;
-            let formatted = vec![format!(
-                "{}{}",
-                self.models.manifest.text_prompt, first.query
-            )];
-            if let Ok(Ok(vecs)) = tokio::task::spawn_blocking(move || {
+            let max_tok = manifest.max_text_tokens;
+            let got_vecs = tokio::task::spawn_blocking(move || {
                 run_text_prompts(&text_arc, &formatted, max_tok)
             })
             .await
-                && let Some(got) = vecs.first()
-                && got.len() == first.expected.len()
-            {
-                let mut exp = first.expected.clone();
+            .map_err(|e| EmbedError::Onnx(format!("parity worker panicked: {e}")))??;
+
+            let mut worst_cos = 1.0_f32;
+            for (entry, got) in entries.iter().zip(got_vecs.iter()) {
+                if got.len() != entry.expected.len() {
+                    self.text_state
+                        .lock()
+                        .expect("text_state mutex poisoned")
+                        .session = None;
+                    return Err(EmbedError::Onnx(format!(
+                        "parity.json dim mismatch on {:?}: got {}, expected {}",
+                        entry.query,
+                        got.len(),
+                        entry.expected.len()
+                    )));
+                }
+                let mut exp = entry.expected.clone();
                 l2_normalize_in_place(&mut exp);
                 let cos = dot(got, &exp);
-                if cos < 0.995 {
-                    tracing::warn!(
-                        cosine = cos,
-                        query = %first.query,
-                        "text encoder parity self-check below 0.995"
-                    );
-                } else {
-                    tracing::info!(cosine = cos, "text encoder parity.json self-check passed");
+                if cos < worst_cos {
+                    worst_cos = cos;
+                }
+                if cos < min_cos {
+                    self.text_state
+                        .lock()
+                        .expect("text_state mutex poisoned")
+                        .session = None;
+                    return Err(EmbedError::Onnx(format!(
+                        "text encoder failed parity.json self-check on {:?}: cosine {:.4} < {:.3}",
+                        entry.query, cos, min_cos
+                    )));
                 }
             }
+            tracing::info!(
+                checked = entries.len(),
+                min_cosine = worst_cos,
+                threshold = min_cos,
+                "text encoder passed parity.json self-check"
+            );
         }
         Ok(())
     }
@@ -202,7 +234,7 @@ impl RustVibeEmbedder {
         self.ensure_audio_loaded().await?;
 
         let session_arc = Arc::clone(&self.audio_session);
-        let batch_cap = if self.models.manifest.audio_single_window {
+        let batch_cap = if self.models.manifest().audio_single_window {
             1
         } else {
             AUDIO_WINDOW_BATCH_SIZE
@@ -257,8 +289,9 @@ impl RustVibeEmbedder {
         self.ensure_text_loaded().await?;
 
         let text_arc = Arc::clone(&self.text_state);
-        let prefix = self.models.manifest.text_prompt.clone();
-        let max_tok = self.models.manifest.max_text_tokens;
+        let manifest = self.models.manifest();
+        let prefix = manifest.text_prompt;
+        let max_tok = manifest.max_text_tokens;
         let owned: Vec<String> = prompts.iter().map(|p| format!("{prefix}{p}")).collect();
 
         tokio::task::spawn_blocking(move || run_text_prompts(&text_arc, &owned, max_tok))
