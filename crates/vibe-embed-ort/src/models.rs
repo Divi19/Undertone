@@ -317,12 +317,15 @@ impl ModelPaths {
     }
 
     /// Probes Hugging Face for `v2/config.json` once; if present, switches to the v2 manifest,
-    /// otherwise cleanly stays on `v1.3` defaults.
+    /// otherwise cleanly stays on `v1.3` defaults. Marks resolution attempted even on network error
+    /// so offline hosts keep using their cached manifest without endlessly retrying.
     pub async fn ensure_manifest_resolved(&self) -> Result<()> {
         if *self.hf_resolved.read().expect("hf_resolved lock poisoned") {
             return Ok(());
         }
-        if let Some(path) = self.ensure_optional_file("v2/config.json").await? {
+        let fetch_res = self.ensure_optional_file("v2/config.json").await;
+        *self.hf_resolved.write().expect("hf_resolved lock poisoned") = true;
+        if let Some(path) = fetch_res? {
             let raw = tokio::fs::read_to_string(&path).await?;
             let parsed = ModelManifest::from_hf_v2_config_json(&raw, "v2")?;
             tracing::info!(
@@ -334,7 +337,6 @@ impl ModelPaths {
             );
             *self.manifest.write().expect("manifest lock poisoned") = parsed;
         }
-        *self.hf_resolved.write().expect("hf_resolved lock poisoned") = true;
         Ok(())
     }
 
