@@ -160,9 +160,7 @@ def split_windows(
     if n == 0:
         return []
     if n <= win_len:
-        padded = np.zeros(win_len, dtype=np.float32)
-        padded[:n] = waveform
-        return [padded]
+        return [waveform.astype(np.float32, copy=False)]
 
     windows: list[np.ndarray] = []
     pos = 0
@@ -172,7 +170,5 @@ def split_windows(
 
     rem = n - pos
     if rem >= min_tail:
-        padded = np.zeros(win_len, dtype=np.float32)
-        padded[:rem] = waveform[pos:]
-        windows.append(padded)
+        windows.append(waveform[pos:].astype(np.float32, copy=False))
     return windows
