@@ -673,6 +673,11 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_conn_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("db mutex poisoned")
+    }
+
     pub fn doctor_stats(&self) -> Result<DoctorDbStats> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let total: usize = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
