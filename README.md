@@ -8,7 +8,7 @@ Undertone plugs into self-hosted **Navidrome** and **Jellyfin** music libraries 
 
 - **Adaptive Multi-Mood Daily Mixes & Audio Rediscover:** PinnerSage Ward clustering + medoids + MIND's adaptive `K` rule + implicit-feedback weighted Kernel Ridge (with sampled weak negatives) + PSD Sliding-Window DPP diversity.
 - **Smooth Smart Radio:** Damped momentum trajectory on the unit sphere with optional Navidrome octave-folded BPM-tag tie-breaking.
-- **Steerable Prompt + Taste Playlists:** Text-to-music retrieval with QB-Norm `DIS` hubness protection (gated on measured skewness), z-score fusion, and explicit `"no X"` negation penalties.
+- **Steerable Prompt + Taste Playlists:** Text-to-music retrieval with score-space z-score fusion, explicit `"no X"` negation penalties, and saved server-synced prompt playlists.
 - **Search by Audio Clip:** Drop a 10-30 s music clip (or full track, automatically sliced to the middle 30 s) through hardened `ffmpeg` decoding to find matching vibes in your library, with an optional toggle to hide near-identical matches (`cosine > 0.98`).
 - **Interactive 2D Vibe Map:** Nightly PCA-50 + pure-Rust FIt-SNE (`bhtsne`) rendered in WebGL (`regl-scatterplot`).
 - **Multi-User & Multi-Library Isolation:** Authenticated LAN UI (`HttpOnly`, `SameSite=Lax` signed session cookie) using your existing Navidrome or Jellyfin login, strictly scoped to each user's accessible libraries.
@@ -16,7 +16,8 @@ Undertone plugs into self-hosted **Navidrome** and **Jellyfin** music libraries 
 ## Quickstart (Docker Compose)
 
 1. Copy `docker-compose.yml`, point `/path/to/your/music:/music:ro` to your read-only music directory, and set `SERVER_TYPE`, `SERVER_URL`, `SERVER_API_KEY`, and `MUSIC_PATH_MAP`.
-2. For **Navidrome**, also configure a non-admin read-only service account (`NAVIDROME_USER` / `NAVIDROME_PASSWORD`) for previews/cover art and install `undertone.ndp` in Navidrome's `plugins/` folder (enabling *Allow all users* and *Allow all libraries* or your chosen libraries).
+2. For **Navidrome**, configure a non-admin read-only service account (`NAVIDROME_USER` / `NAVIDROME_PASSWORD`) for previews/cover art and install `undertone.ndp` in Navidrome's `plugins/` folder (enabling *Allow all users* and *Allow all libraries* or your chosen libraries).
+   - *Optional direct local-file indexing:* By default Navidrome hides real disk paths (`ND_SUBSONIC_DEFAULTREPORTREALPATH=false`), so Undertone automatically falls back to local metadata matching or transcoded 192 kbps MP3 streaming. On trusted private LANs you can set `ND_SUBSONIC_DEFAULTREPORTREALPATH=true` on Navidrome so Undertone reads your `/music:ro` files directly without transcoding.
 3. Start Undertone:
 
 ```bash

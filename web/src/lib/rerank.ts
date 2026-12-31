@@ -53,8 +53,9 @@ export function rerankCandidatesClient(
 
   scored.sort((a, b) => b.fused_score - a.fused_score);
 
-  // Apply rolling artist-window diversity (max 1 track per artist in 5-track window)
-  // over the top `max(limit * 3, 40)` fused candidates so Builder results match server mixes.
+  // Apply fast client-side rolling artist-window capping (max 1 per artist in 5-track window)
+  // over the top `max(limit * 3, 40)` fused candidates for instant slider preview.
+  // Saved playlists generated on the server apply full DPP diversity reranking.
   const limit = Math.max(1, opts.limit);
   const pool = scored.slice(0, Math.max(limit * 3, 40));
   const picked: RankedCandidate[] = [];
