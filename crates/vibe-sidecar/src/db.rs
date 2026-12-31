@@ -59,6 +59,46 @@ pub struct TrackRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSignalUpsert {
+    pub user_key: String,
+    pub track_id: i64,
+    pub play_count: i64,
+    pub last_played_at: Option<i64>,
+    pub skip_count: i64,
+    pub last_skipped_at: Option<i64>,
+    pub starred: bool,
+    pub user_rating: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSignalRow {
+    pub track_id: i64,
+    pub play_count: i64,
+    pub last_played_at: Option<i64>,
+    pub skip_count: i64,
+    pub starred: bool,
+    pub user_rating: i64,
+    pub disliked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedPlaylistRecord {
+    pub id: i64,
+    pub user_key: String,
+    pub name: String,
+    pub server_playlist_id: Option<String>,
+    pub mode: String,
+    pub prompt_positive: Option<String>,
+    pub prompt_negative: Option<String>,
+    pub taste_weight: f32,
+    pub diversity_lambda: f32,
+    pub track_limit: usize,
+    pub cron_expr: Option<String>,
+    pub last_generated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorDbStats {
     pub total_tracks: usize,
     pub embedded_tracks: usize,
@@ -280,6 +320,216 @@ impl Database {
             .query_map(params![user_key], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(libs)
+    }
+
+    pub fn upsert_user_signal(&self, sig: &UserSignalUpsert) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO user_signals (
+                user_key, track_id, play_count, last_played_at, skip_count,
+                last_skipped_at, starred, user_rating, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(user_key, track_id) DO UPDATE SET
+                play_count      = excluded.play_count,
+                last_played_at  = COALESCE(excluded.last_played_at, user_signals.last_played_at),
+                skip_count      = excluded.skip_count,
+                last_skipped_at = COALESCE(excluded.last_skipped_at, user_signals.last_skipped_at),
+                starred         = excluded.starred,
+                user_rating     = excluded.user_rating,
+                updated_at      = excluded.updated_at",
+            params![
+                sig.user_key,
+                sig.track_id,
+                sig.play_count,
+                sig.last_played_at,
+                sig.skip_count,
+                sig.last_skipped_at,
+                i64::from(sig.starred),
+                sig.user_rating,
+                sig.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_user_scrobbles(&self, user_key: &str, entries: &[(i64, i64)]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        for &(track_id, played_at) in entries {
+            tx.execute(
+                "INSERT OR IGNORE INTO user_scrobbles (user_key, track_id, played_at) VALUES (?1, ?2, ?3)",
+                params![user_key, track_id, played_at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_user_signals(&self, user_key: &str) -> Result<Vec<UserSignalRow>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT track_id, play_count, last_played_at, skip_count, starred, user_rating, disliked
+             FROM user_signals WHERE user_key = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![user_key], |row| {
+                Ok(UserSignalRow {
+                    track_id: row.get(0)?,
+                    play_count: row.get(1)?,
+                    last_played_at: row.get(2)?,
+                    skip_count: row.get(3)?,
+                    starred: row.get::<_, i64>(4)? != 0,
+                    user_rating: row.get(5)?,
+                    disliked: row.get::<_, i64>(6)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_disliked(
+        &self,
+        user_key: &str,
+        track_id: i64,
+        disliked: bool,
+        now: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO user_signals (user_key, track_id, disliked, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_key, track_id) DO UPDATE SET
+                disliked = excluded.disliked,
+                updated_at = excluded.updated_at",
+            params![user_key, track_id, i64::from(disliked), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_disliked(&self, user_key: &str) -> Result<Vec<i64>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT track_id FROM user_signals WHERE user_key = ?1 AND disliked = 1 ORDER BY updated_at DESC",
+        )?;
+        let ids = stmt
+            .query_map(params![user_key], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn get_track_by_id(&self, track_id: i64) -> Result<Option<TrackRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let rec = conn
+            .query_row(
+                "SELECT id, server_item_id, library_id, title, artist, album, bpm, qb_log_z, qb_active, map_x, map_y
+                 FROM tracks WHERE id = ?1",
+                params![track_id],
+                |row| {
+                    Ok(TrackRecord {
+                        id: row.get(0)?,
+                        server_item_id: row.get(1)?,
+                        library_id: row.get(2)?,
+                        title: row.get(3)?,
+                        artist: row.get(4)?,
+                        album: row.get(5)?,
+                        bpm: row.get::<_, Option<f64>>(6)?.map(|v| v as f32),
+                        qb_log_z: row.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+                        qb_active: row.get::<_, i64>(8)? != 0,
+                        map_x: row.get::<_, Option<f64>>(9)?.map(|v| v as f32),
+                        map_y: row.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn user_can_access_track(&self, user_key: &str, track_id: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let allowed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tracks t
+             JOIN user_libraries ul ON ul.library_id = t.library_id
+             WHERE ul.user_key = ?1 AND t.id = ?2",
+            params![user_key, track_id],
+            |row| row.get(0),
+        )?;
+        Ok(allowed > 0)
+    }
+
+    pub fn upsert_managed_playlist(&self, pl: &ManagedPlaylistRecord) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        if pl.id > 0 {
+            conn.execute(
+                "UPDATE managed_playlists
+                 SET name = ?1, server_playlist_id = ?2, mode = ?3, prompt_positive = ?4,
+                     prompt_negative = ?5, taste_weight = ?6, diversity_lambda = ?7,
+                     track_limit = ?8, cron_expr = ?9, last_generated_at = ?10
+                 WHERE id = ?11 AND user_key = ?12",
+                params![
+                    pl.name,
+                    pl.server_playlist_id,
+                    pl.mode,
+                    pl.prompt_positive,
+                    pl.prompt_negative,
+                    pl.taste_weight as f64,
+                    pl.diversity_lambda as f64,
+                    pl.track_limit as i64,
+                    pl.cron_expr,
+                    pl.last_generated_at,
+                    pl.id,
+                    pl.user_key,
+                ],
+            )?;
+            return Ok(pl.id);
+        }
+        conn.execute(
+            "INSERT INTO managed_playlists (
+                user_key, name, server_playlist_id, mode, prompt_positive, prompt_negative,
+                taste_weight, diversity_lambda, track_limit, cron_expr, last_generated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                pl.user_key,
+                pl.name,
+                pl.server_playlist_id,
+                pl.mode,
+                pl.prompt_positive,
+                pl.prompt_negative,
+                pl.taste_weight as f64,
+                pl.diversity_lambda as f64,
+                pl.track_limit as i64,
+                pl.cron_expr,
+                pl.last_generated_at,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_managed_playlists(&self, user_key: &str) -> Result<Vec<ManagedPlaylistRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, user_key, name, server_playlist_id, mode, prompt_positive, prompt_negative,
+                    taste_weight, diversity_lambda, track_limit, cron_expr, last_generated_at
+             FROM managed_playlists WHERE user_key = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_key], |row| {
+                Ok(ManagedPlaylistRecord {
+                    id: row.get(0)?,
+                    user_key: row.get(1)?,
+                    name: row.get(2)?,
+                    server_playlist_id: row.get(3)?,
+                    mode: row.get(4)?,
+                    prompt_positive: row.get(5)?,
+                    prompt_negative: row.get(6)?,
+                    taste_weight: row.get::<_, f64>(7)? as f32,
+                    diversity_lambda: row.get::<_, f64>(8)? as f32,
+                    track_limit: row.get::<_, i64>(9)? as usize,
+                    cron_expr: row.get(10)?,
+                    last_generated_at: row.get(11)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Loads all embedded (`embed_status = 'ok'`) tracks into memory as `(records, EmbeddingMatrix)`.
