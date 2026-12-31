@@ -52,6 +52,7 @@ pub struct AppState {
     pub embedder: Option<Arc<RustVibeEmbedder>>,
     pub http: reqwest::Client,
     pub cache: Arc<RwLock<Option<Arc<CachedIndex>>>>,
+    pub progress_tx: watch::Sender<IndexProgress>,
     pub progress_rx: watch::Receiver<IndexProgress>,
 }
 
@@ -174,6 +175,7 @@ pub fn build_router(state: AppState) -> Router {
         // Doctor & Live Index SSE
         .route("/api/v1/doctor", get(doctor))
         .route("/api/v1/events/index", get(index_progress_sse))
+        .route("/api/v1/sync", post(trigger_sync))
         // Search, Clip Search, Clusters, Radio, Vibe Map
         .route("/api/v1/search", post(search_text))
         .route(
@@ -314,6 +316,47 @@ async fn index_progress_sse(State(state): State<AppState>, headers: HeaderMap) -
         .into_response()
 }
 
+async fn trigger_sync(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let authed = state.require_user(&headers).is_ok()
+        || verify_plugin_secret(&headers, &state.config.server_api_key);
+    if !authed {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(embedder) = &state.embedder else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "embedder not initialized" })),
+        )
+            .into_response();
+    };
+    let resolver = crate::resolver::TrackResolver::from_config(&state.config);
+    match crate::indexer::run_incremental_index(
+        &state.db,
+        &resolver,
+        embedder.as_ref(),
+        DEFAULT_MODEL_VERSION,
+        500,
+        &state.progress_tx,
+    )
+    .await
+    {
+        Ok(prog) => {
+            let loaded = state.reload_index_cache(EMBED_DIM).unwrap_or(0);
+            Json(serde_json::json!({
+                "ok": true,
+                "progress": prog,
+                "cached_tracks": loaded,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct TextSearchRequest {
     prompt: String,
@@ -372,8 +415,16 @@ async fn search_text(
         pos_parsed
     };
 
-    let Ok(prompt_vec) = embedder.embed_text(&pos_query).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let prompt_vec = match embedder.embed_text(&pos_query).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(err = %e, "text embedding failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
     };
     let Ok(raw_prompt) = cached.matrix.cosine_scores(&prompt_vec) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -1212,13 +1263,14 @@ mod tests {
             port: 7878,
         };
         let db = Database::open_in_memory().unwrap();
-        let (_tx, rx) = watch::channel(IndexProgress::default());
+        let (tx, rx) = watch::channel(IndexProgress::default());
         AppState {
             config: Arc::new(cfg),
             db,
             embedder: None,
             http: reqwest::Client::new(),
             cache: Arc::new(RwLock::new(None)),
+            progress_tx: tx,
             progress_rx: rx,
         }
     }

@@ -35,13 +35,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .ok()
     .map(Arc::new);
 
-    let (_progress_tx, progress_rx) = watch::channel(IndexProgress::default());
+    let (progress_tx, progress_rx) = watch::channel(IndexProgress::default());
     let state = AppState {
         config: cfg.clone(),
         db,
         embedder,
         http: reqwest::Client::new(),
         cache: Arc::new(RwLock::new(None)),
+        progress_tx,
         progress_rx,
     };
 
