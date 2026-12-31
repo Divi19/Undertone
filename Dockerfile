@@ -9,15 +9,16 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build Rust sidecar with compiled SPA embedded via rust-embed
-FROM rust:1-bookworm AS rust-builder
+# Uses Debian Trixie (GCC 14 / libstdc++ 14) matching ort-sys prebuilt Linux ORT binaries.
+FROM rust:1-trixie AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY --from=web-builder /src/web/dist ./web/dist
 RUN cargo build --release -p vibe-sidecar --bin undertone
 
-# Stage 3: Minimal non-root Debian runtime (0 MB Node.js)
-FROM debian:bookworm-slim AS runtime
+# Stage 3: Minimal non-root Debian Trixie runtime (0 MB Node.js)
+FROM debian:trixie-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
