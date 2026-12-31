@@ -8,9 +8,11 @@ use crate::auth::{
 };
 use crate::config::{ServerType, SidecarConfig};
 use crate::db::{
-    Database, DoctorDbStats, ManagedPlaylistRecord, TrackRecord, TrackUpsert, UserSignalUpsert,
+    Database, DoctorDbStats, ErrorTypeCount, ManagedPlaylistRecord, TrackRecord, TrackUpsert,
+    UserSignalUpsert,
 };
 use crate::indexer::IndexProgress;
+use crate::metrics::{LatencySummary, LookupTierCounts, MetricsCollector};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -64,6 +66,7 @@ pub struct AppState {
     pub sync_running: Arc<AtomicBool>,
     pub last_map_count: Arc<AtomicUsize>,
     pub last_plugin_version: Arc<RwLock<Option<String>>>,
+    pub metrics: Arc<MetricsCollector>,
 }
 
 impl AppState {
@@ -301,6 +304,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/me", get(auth_me))
         // Doctor & Live Index SSE
         .route("/api/v1/doctor", get(doctor))
+        .route("/api/v1/metrics", get(get_metrics))
         .route("/api/v1/events/index", get(index_progress_sse))
         .route("/api/v1/sync", post(trigger_sync))
         .route("/api/v1/admin/backup", post(admin_backup))
@@ -448,6 +452,36 @@ async fn doctor(State(state): State<AppState>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
+#[derive(Serialize)]
+struct MetricsResponse {
+    indexed_per_hour: usize,
+    errors_by_type: Vec<ErrorTypeCount>,
+    lookup_tiers: LookupTierCounts,
+    search_latency_ms: LatencySummary,
+    embed_latency_ms: LatencySummary,
+}
+
+async fn get_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = state.require_user(&headers) {
+        return code.into_response();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let indexed_per_hour = state.db.count_indexed_since(now - 3600).unwrap_or(0);
+    let errors_by_type = state.db.grouped_embed_errors().unwrap_or_default();
+    let rt = state.metrics.snapshot();
+    Json(MetricsResponse {
+        indexed_per_hour,
+        errors_by_type,
+        lookup_tiers: rt.lookup_tiers,
+        search_latency_ms: rt.search_latency_ms,
+        embed_latency_ms: rt.embed_latency_ms,
+    })
+    .into_response()
+}
+
 async fn index_progress_sse(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(code) = state.require_user(&headers) {
         return code.into_response();
@@ -558,6 +592,7 @@ async fn search_text(
     headers: HeaderMap,
     Json(req): Json<TextSearchRequest>,
 ) -> Response {
+    let started = std::time::Instant::now();
     let user = match state.require_user(&headers) {
         Ok(u) => u,
         Err(code) => return code.into_response(),
@@ -639,6 +674,10 @@ async fn search_text(
             }
         })
         .collect();
+
+    state
+        .metrics
+        .record_search_ms(started.elapsed().as_secs_f64() * 1000.0);
 
     Json(serde_json::json!({
         "positive_prompt": pos_query,
@@ -1562,6 +1601,7 @@ mod tests {
             sync_running: Arc::new(AtomicBool::new(false)),
             last_map_count: Arc::new(AtomicUsize::new(0)),
             last_plugin_version: Arc::new(RwLock::new(None)),
+            metrics: Arc::new(MetricsCollector::new()),
         }
     }
 
@@ -1887,6 +1927,7 @@ mod tests {
             sync_running: Arc::new(AtomicBool::new(false)),
             last_map_count: Arc::new(AtomicUsize::new(0)),
             last_plugin_version: Arc::new(RwLock::new(None)),
+            metrics: Arc::new(MetricsCollector::new()),
         };
 
         // 1. Even BEFORE marking stale tracks pending, load_embedding_matrix refuses v1.3 rows on v2
@@ -2246,5 +2287,105 @@ mod tests {
         assert_eq!(json["ok"], true);
         let path = std::path::PathBuf::from(json["path"].as_str().unwrap());
         assert!(path.exists(), "backup file should exist at {path:?}");
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_requires_login_and_reports_latencies_and_errors() {
+        let state = test_state();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let t1 = state
+            .db
+            .upsert_track(&TrackUpsert {
+                server_type: "navidrome".into(),
+                server_item_id: "m1".into(),
+                library_id: "lib1".into(),
+                file_path: None,
+                mtime_ns: None,
+                file_size: None,
+                title: Some("OK Track".into()),
+                artist: None,
+                album: None,
+                genre: None,
+                year: None,
+                duration_sec: None,
+                bpm: None,
+                model_version: "v1.3".into(),
+            })
+            .unwrap();
+        state
+            .db
+            .save_embedding(t1, &[1.0, 0.0, 0.0, 0.0], "v1.3", now)
+            .unwrap();
+
+        let t2 = state
+            .db
+            .upsert_track(&TrackUpsert {
+                server_type: "navidrome".into(),
+                server_item_id: "m2".into(),
+                library_id: "lib1".into(),
+                file_path: None,
+                mtime_ns: None,
+                file_size: None,
+                title: Some("Bad Track".into()),
+                artist: None,
+                album: None,
+                genre: None,
+                year: None,
+                duration_sec: None,
+                bpm: None,
+                model_version: "v1.3".into(),
+            })
+            .unwrap();
+        state
+            .db
+            .mark_embed_error(t2, "ffmpeg decode failed: invalid mp3")
+            .unwrap();
+
+        state.metrics.record_search_ms(12.0);
+        state.metrics.record_search_ms(24.0);
+        state.metrics.record_embed_ms(850.0);
+        state
+            .metrics
+            .record_lookup_tier(crate::metrics::LookupTier::Tier1);
+
+        let app = build_router(state.clone());
+
+        // Unauthenticated -> 401
+        let unauth = app
+            .clone()
+            .oneshot(Request::get("/api/v1/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Logged-in user -> 200 with expected fields
+        let token = sign_session("alice", "Alice", &state.config.session_secret).unwrap();
+        let resp = app
+            .oneshot(
+                Request::get("/api/v1/metrics")
+                    .header(header::COOKIE, format!("undertone_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 32)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["indexed_per_hour"], 1);
+        assert_eq!(json["lookup_tiers"]["tier1_hits"], 1);
+        assert_eq!(json["search_latency_ms"]["samples"], 2);
+        assert_eq!(json["search_latency_ms"]["median"], 18.0);
+        assert_eq!(json["embed_latency_ms"]["median"], 850.0);
+        assert_eq!(
+            json["errors_by_type"][0]["error_type"],
+            "audio_decode_error"
+        );
+        assert_eq!(json["errors_by_type"][0]["count"], 1);
     }
 }

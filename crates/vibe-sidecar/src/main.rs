@@ -12,6 +12,7 @@ use vibe_sidecar::api::{AppState, build_router};
 use vibe_sidecar::config::SidecarConfig;
 use vibe_sidecar::db::Database;
 use vibe_sidecar::indexer::IndexProgress;
+use vibe_sidecar::metrics::MetricsCollector;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -57,6 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sync_running: Arc::new(AtomicBool::new(false)),
         last_map_count: Arc::new(AtomicUsize::new(0)),
         last_plugin_version: Arc::new(RwLock::new(None)),
+        metrics: Arc::new(MetricsCollector::new()),
     };
 
     let active_ver = state.active_model_version();
