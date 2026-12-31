@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod indexer;
 pub mod jellyfin;
+pub mod metrics;
 pub mod resolver;
 pub mod scheduler;
 pub mod ui;

@@ -322,6 +322,7 @@ pub async fn run_full_sync(state: &AppState) -> crate::Result<Option<SyncSummary
             &model_version,
             500,
             &state.progress_tx,
+            Some(state.metrics.as_ref()),
             || {
                 let _ = state.reload_index_cache(EMBED_DIM);
             },

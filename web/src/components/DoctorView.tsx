@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { Activity, CheckCircle2, FolderCheck, Gauge, Music, RefreshCw } from "lucide-react";
-import { api, type DoctorResponse, type IndexProgress } from "../lib/api";
+import { api, type DoctorResponse, type IndexProgress, type MetricsResponse } from "../lib/api";
 
 export function DoctorView() {
   const [doctor, setDoctor] = useState<DoctorResponse | null>(null);
+  const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
   const [liveProgress, setLiveProgress] = useState<IndexProgress | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
@@ -30,8 +31,9 @@ export function DoctorView() {
 
   async function refresh() {
     try {
-      const data = await api.doctor();
+      const [data, m] = await Promise.all([api.doctor(), api.metrics().catch(() => null)]);
       setDoctor(data);
+      setMetrics(m);
       setLiveProgress(data.index_progress);
       setError(null);
     } catch (err) {
@@ -159,6 +161,59 @@ export function DoctorView() {
           />
         </div>
       </div>
+
+      {metrics && (
+        <div className="rounded-xl border border-zinc-800 bg-[#12141c] p-5 space-y-4">
+          <h3 className="text-sm font-semibold text-zinc-100">Runtime Metrics</h3>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+            <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+              <div className="text-zinc-400">Indexed (last hour)</div>
+              <div className="mt-1 tabular-nums text-base font-semibold text-zinc-100">
+                {metrics.indexed_per_hour.toLocaleString()} songs/hr
+              </div>
+            </div>
+            <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+              <div className="text-zinc-400">Search Latency</div>
+              <div className="mt-1 tabular-nums text-base font-semibold text-zinc-100">
+                {metrics.search_latency_ms.samples > 0
+                  ? `${metrics.search_latency_ms.median.toFixed(1)} ms med · ${metrics.search_latency_ms.p95.toFixed(1)} ms p95`
+                  : "No searches yet"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+              <div className="text-zinc-400">Embed Time / Song</div>
+              <div className="mt-1 tabular-nums text-base font-semibold text-zinc-100">
+                {metrics.embed_latency_ms.samples > 0
+                  ? `${metrics.embed_latency_ms.median.toFixed(0)} ms med · ${metrics.embed_latency_ms.p95.toFixed(0)} ms p95`
+                  : "No embeds since boot"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+              <div className="text-zinc-400">Lookup Tiers (since boot)</div>
+              <div className="mt-1 tabular-nums text-sm font-medium text-zinc-200">
+                T1: {metrics.lookup_tiers.tier1_hits} · T2: {metrics.lookup_tiers.tier2_hits} · Remote:{" "}
+                {metrics.lookup_tiers.tier3_fallbacks}
+              </div>
+            </div>
+          </div>
+
+          {metrics.errors_by_type.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-zinc-400">Indexing Errors by Type</div>
+              <div className="flex flex-wrap gap-2">
+                {metrics.errors_by_type.map((e) => (
+                  <span
+                    key={e.error_type}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 font-mono text-xs text-red-300"
+                  >
+                    {e.error_type}: {e.count}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

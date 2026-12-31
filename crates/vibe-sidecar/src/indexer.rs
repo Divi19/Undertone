@@ -1,6 +1,7 @@
 //! Incremental background indexer with live `tokio::sync::watch` progress reporting.
 
 use crate::db::Database;
+use crate::metrics::{LookupTier, MetricsCollector};
 use crate::resolver::{PathMatchStats, ResolvedSource, TrackResolver};
 use crate::{Result, SidecarError};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,7 @@ impl AudioEmbedBackend for RustVibeEmbedder {
 /// Drains ALL pending tracks in `db` in chunks of `chunk_size` until none remain,
 /// updating `progress_tx` after every track and invoking `on_chunk_done` after each chunk
 /// so the live in-memory search index stays fresh during large library imports.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_incremental_index<B, F>(
     db: &Database,
     resolver: &TrackResolver,
@@ -65,6 +67,7 @@ pub async fn run_incremental_index<B, F>(
     model_version: &str,
     chunk_size: usize,
     progress_tx: &watch::Sender<IndexProgress>,
+    metrics: Option<&MetricsCollector>,
     mut on_chunk_done: F,
 ) -> Result<IndexProgress>
 where
@@ -97,13 +100,20 @@ where
         }
 
         for track in pending {
+            let track_start = Instant::now();
             let embed_res = match resolver.resolve(&track) {
                 Some(ResolvedSource::LocalTier1(p)) => {
                     progress.path_stats.tier1_hits += 1;
+                    if let Some(m) = metrics {
+                        m.record_lookup_tier(LookupTier::Tier1);
+                    }
                     backend.embed_file(&p).await
                 }
                 Some(ResolvedSource::LocalTier2(p)) => {
                     progress.path_stats.tier2_hits += 1;
+                    if let Some(m) = metrics {
+                        m.record_lookup_tier(LookupTier::Tier2);
+                    }
                     backend.embed_file(&p).await
                 }
                 Some(ResolvedSource::RemoteStream {
@@ -112,6 +122,9 @@ where
                     auth_header,
                 }) => {
                     progress.path_stats.tier3_fallbacks += 1;
+                    if let Some(m) = metrics {
+                        m.record_lookup_tier(LookupTier::Tier3);
+                    }
                     match fetch_remote_bytes(&client, &url, &query, auth_header).await {
                         Ok(bytes) => backend.embed_full_bytes(bytes).await,
                         Err(e) => Err(e.to_string()),
@@ -130,6 +143,9 @@ where
                         .as_secs() as i64;
                     db.save_embedding(track.id, &vec, model_version, now)?;
                     progress.succeeded += 1;
+                    if let Some(m) = metrics {
+                        m.record_embed_ms(track_start.elapsed().as_secs_f64() * 1000.0);
+                    }
                 }
                 Err(err_msg) => {
                     tracing::warn!(track_id = track.id, err = %err_msg, "failed to embed track");
@@ -271,7 +287,7 @@ mod tests {
         let (tx, _rx) = watch::channel(IndexProgress::default());
 
         let final_prog =
-            run_incremental_index(&db, &resolver, &MockEmbedder, "v1.3", 1, &tx, || {})
+            run_incremental_index(&db, &resolver, &MockEmbedder, "v1.3", 1, &tx, None, || {})
                 .await
                 .unwrap();
         assert_eq!(final_prog.succeeded, 1);
