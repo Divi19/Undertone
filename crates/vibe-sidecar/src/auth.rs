@@ -6,10 +6,37 @@ use crate::config::{ServerType, SidecarConfig};
 use crate::{Result, SidecarError};
 use axum::http::{HeaderMap, header};
 use hmac::{Hmac, Mac};
+use md5::{Digest, Md5};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+
+/// Canonicalizes a media-server user key (Navidrome usernames are case-insensitive;
+/// Jellyfin UUIDs are lowercase hex).
+pub fn canonical_user_key(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+/// Builds Subsonic salted MD5 authentication query pairs `(u, t, s, v, c)` without ever
+/// placing a plaintext password `p=` in a URL or log line.
+pub fn subsonic_auth_params(username: &str, password: &str) -> Vec<(String, String)> {
+    let mut salt_bytes = [0_u8; 6];
+    rand::rng().fill_bytes(&mut salt_bytes);
+    let salt = hex::encode(salt_bytes);
+    let mut hasher = Md5::new();
+    hasher.update(password.as_bytes());
+    hasher.update(salt.as_bytes());
+    let token = hex::encode(hasher.finalize());
+    vec![
+        ("u".into(), username.to_string()),
+        ("t".into(), token),
+        ("s".into(), salt),
+        ("v".into(), "1.16.1".into()),
+        ("c".into(), "undertone".into()),
+    ]
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -117,15 +144,11 @@ pub async fn verify_media_server_credentials(
     match config.server_type {
         ServerType::Navidrome => {
             let url = format!("{}/rest/ping.view", config.server_url);
+            let mut params = subsonic_auth_params(username, password);
+            params.push(("f".into(), "json".into()));
             let resp = client
                 .get(&url)
-                .query(&[
-                    ("u", username),
-                    ("p", password),
-                    ("v", "1.16.1"),
-                    ("c", "undertone"),
-                    ("f", "json"),
-                ])
+                .query(&params)
                 .send()
                 .await
                 .map_err(|e| SidecarError::Other(format!("Navidrome ping failed: {e}")))?;
@@ -140,7 +163,7 @@ pub async fn verify_media_server_credentials(
             if status != "ok" {
                 return Err(SidecarError::Other("Invalid Navidrome credentials".into()));
             }
-            Ok((username.to_string(), username.to_string()))
+            Ok((canonical_user_key(username), username.trim().to_string()))
         }
         ServerType::Jellyfin => {
             let url = format!("{}/Users/AuthenticateByName", config.server_url);
