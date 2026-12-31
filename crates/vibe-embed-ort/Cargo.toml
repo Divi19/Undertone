@@ -1,0 +1,25 @@
+[package]
+name = "vibe-embed-ort"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Rust ONNX Runtime embedder, hardened ffmpeg decoder, and precision auto-benchmark for Undertone"
+
+[features]
+default = ["download-binaries"]
+download-binaries = ["ort/download-binaries", "ort/tls-rustls"]
+load-dynamic = ["ort/load-dynamic"]
+
+[dependencies]
+vibe-core = { path = "../vibe-core" }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std"] }
+tokenizers = { version = "1.0", features = ["regex"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
