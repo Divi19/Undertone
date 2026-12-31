@@ -197,6 +197,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/similar_tracks", get(audiomuse_similar_tracks))
         .route("/api/find_path", get(audiomuse_find_path))
         .route("/api/similar_artists", get(audiomuse_similar_artists))
+        // Embedded React 19 SPA static assets & client-side fallback
+        .fallback(crate::ui::spa_fallback)
         .with_state(state)
 }
 
@@ -1347,6 +1349,7 @@ mod tests {
         assert_eq!(state.reload_index_cache(4).unwrap(), 2);
 
         let sim_resp = app
+            .clone()
             .oneshot(
                 Request::get("/api/similar_tracks?item_id=s1&n=5")
                     .body(Body::empty())
@@ -1355,5 +1358,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sim_resp.status(), StatusCode::OK);
+
+        // Verify embedded React SPA serves index.html on `/` and returns 404 on unknown `/api/*`
+        let ui_resp = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ui_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html"
+        );
+
+        let api_404 = app
+            .oneshot(
+                Request::get("/api/v1/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_404.status(), StatusCode::NOT_FOUND);
     }
 }

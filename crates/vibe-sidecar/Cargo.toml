@@ -15,6 +15,8 @@ path = "src/main.rs"
 vibe-core = { path = "../vibe-core" }
 vibe-embed-ort = { path = "../vibe-embed-ort" }
 axum = { version = "0.8", features = ["multipart"] }
+rust-embed = "8"
+mime_guess = "2"
 tokio-stream = { version = "0.1", features = ["sync"] }
 hmac = "0.12"
 sha2 = "0.10"
