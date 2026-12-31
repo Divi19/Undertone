@@ -1,0 +1,383 @@
+//! Rust ONNX Runtime embedder (`ort 2.0.0-rc.15` + `tokenizers 1.0`) with lazy text-model
+//! loading/unloading and first-boot `int8` vs `fp32` precision auto-benchmarking.
+
+use crate::audio::{
+    AUDIO_SAMPLE_RATE, FFMPEG_TIMEOUT_SEC, decode_audio_bytes, decode_audio_file,
+    slice_middle_clip, split_windows,
+};
+use crate::models::{ModelPaths, ModelPrecision};
+use crate::{EmbedError, Result};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::value::Tensor;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokenizers::{EncodeOptions, Tokenizer};
+use vibe_core::matrix::l2_normalize_in_place;
+
+pub const EMBED_DIM: usize = 512;
+pub const MAX_TEXT_TOKENS: usize = 256;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecisionBenchmarkResult {
+    pub audio_precision: ModelPrecision,
+    pub audio_int8_ms: f64,
+    pub audio_fp32_ms: Option<f64>,
+    pub text_precision: ModelPrecision,
+    pub text_int8_ms: f64,
+    pub text_fp32_ms: Option<f64>,
+}
+
+struct TextState {
+    session: Option<Session>,
+    tokenizer: Option<Tokenizer>,
+    last_used: Instant,
+}
+
+pub struct RustVibeEmbedder {
+    env: Environment,
+    models: ModelPaths,
+    intra_threads: usize,
+    audio_precision: ModelPrecision,
+    text_precision: ModelPrecision,
+    text_idle_unload: Duration,
+    audio_session: Mutex<Option<Session>>,
+    text_state: Mutex<TextState>,
+}
+
+impl RustVibeEmbedder {
+    pub fn new(
+        models: ModelPaths,
+        intra_threads: usize,
+        audio_precision: ModelPrecision,
+        text_precision: ModelPrecision,
+        text_idle_unload_sec: u64,
+    ) -> Result<Self> {
+        let env = ort::init()
+            .with_name("undertone")
+            .build()
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+        Ok(Self {
+            env,
+            models,
+            intra_threads: intra_threads.max(1),
+            audio_precision,
+            text_precision,
+            text_idle_unload: Duration::from_secs(text_idle_unload_sec),
+            audio_session: Mutex::new(None),
+            text_state: Mutex::new(TextState {
+                session: None,
+                tokenizer: None,
+                last_used: Instant::now(),
+            }),
+        })
+    }
+
+    fn build_session(&self, model_path: &Path) -> Result<Session> {
+        Session::builder(&self.env)
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?
+            .with_intra_threads(self.intra_threads)
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?
+            .with_inter_threads(1)
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?
+            .commit_from_file(model_path)
+            .map_err(|e| EmbedError::Onnx(e.to_string()))
+    }
+
+    /// Ensures the audio ONNX model is downloaded and loaded in memory.
+    pub async fn ensure_audio_loaded(&self) -> Result<()> {
+        let already = self
+            .audio_session
+            .lock()
+            .expect("audio_session mutex poisoned")
+            .is_some();
+        if already {
+            return Ok(());
+        }
+        let path = self.models.ensure_audio_model(self.audio_precision).await?;
+        let sess = self.build_session(&path)?;
+        *self
+            .audio_session
+            .lock()
+            .expect("audio_session mutex poisoned") = Some(sess);
+        Ok(())
+    }
+
+    /// Ensures the v1.3 search ONNX model and tokenizer are downloaded and loaded.
+    pub async fn ensure_text_loaded(&self) -> Result<()> {
+        {
+            let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
+            if guard.session.is_some() && guard.tokenizer.is_some() {
+                guard.last_used = Instant::now();
+                return Ok(());
+            }
+        }
+        let (model_path, tok_path) = self.models.ensure_text_model(self.text_precision).await?;
+        let sess = self.build_session(&model_path)?;
+        let tok =
+            tokenizers::from_file(&tok_path).map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
+
+        let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
+        guard.session = Some(sess);
+        guard.tokenizer = Some(tok);
+        guard.last_used = Instant::now();
+        Ok(())
+    }
+
+    /// Unloads the search encoder if idle longer than `text_idle_unload` to reclaim RAM.
+    pub fn maybe_unload_text(&self) -> bool {
+        if self.text_idle_unload.is_zero() {
+            return false;
+        }
+        let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
+        if guard.session.is_some() && guard.last_used.elapsed() >= self.text_idle_unload {
+            guard.session = None;
+            return true;
+        }
+        false
+    }
+
+    /// Embeds a 32 kHz mono `f32` waveform into a 512-d L2-normalized vector.
+    pub async fn embed_waveform(&self, waveform: &[f32]) -> Result<Vec<f32>> {
+        let windows = split_windows(waveform, AUDIO_SAMPLE_RATE);
+        if windows.is_empty() {
+            return Err(EmbedError::AudioDecode("empty audio waveform".into()));
+        }
+        self.ensure_audio_loaded().await?;
+
+        let batch_size = windows.len();
+        let win_len = windows[0].len();
+        let mut flat = Vec::with_capacity(batch_size * win_len);
+        for w in windows {
+            flat.extend_from_slice(&w);
+        }
+
+        let tensor = Tensor::from_array(([batch_size, win_len], flat))
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+
+        let mut guard = self
+            .audio_session
+            .lock()
+            .expect("audio_session mutex poisoned");
+        let sess = guard
+            .as_mut()
+            .ok_or_else(|| EmbedError::Onnx("audio session not loaded".into()))?;
+        let input_name = sess.inputs()[0].name().to_string();
+        let outputs = sess
+            .run(ort::inputs![input_name => tensor])
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+
+        let dim = *shape.last().unwrap_or(&(EMBED_DIM as i64)) as usize;
+        let mut mean = vec![0.0_f32; dim];
+        for row in data.chunks_exact(dim) {
+            for (acc, &v) in mean.iter_mut().zip(row.iter()) {
+                *acc += v;
+            }
+        }
+        let inv = 1.0 / (batch_size as f32);
+        for v in &mut mean {
+            *v *= inv;
+        }
+        l2_normalize_in_place(&mut mean);
+        Ok(mean)
+    }
+
+    pub async fn embed_audio_file(&self, path: &Path) -> Result<Vec<f32>> {
+        let p = path.to_path_buf();
+        let wav = tokio::task::spawn_blocking(move || decode_audio_file(&p, FFMPEG_TIMEOUT_SEC))
+            .await
+            .map_err(|e| EmbedError::AudioDecode(e.to_string()))??;
+        self.embed_waveform(&wav).await
+    }
+
+    pub async fn embed_audio_clip_bytes(&self, raw_bytes: Vec<u8>) -> Result<Vec<f32>> {
+        let wav = tokio::task::spawn_blocking(move || {
+            let full = decode_audio_bytes(&raw_bytes, FFMPEG_TIMEOUT_SEC)?;
+            slice_middle_clip(&full, AUDIO_SAMPLE_RATE)
+        })
+        .await
+        .map_err(|e| EmbedError::AudioDecode(e.to_string()))??;
+        self.embed_waveform(&wav).await
+    }
+
+    /// Embeds a single search prompt into a 512-d L2-normalized vector.
+    pub async fn embed_text(&self, prompt: &str) -> Result<Vec<f32>> {
+        let batch = self.embed_texts(&[prompt]).await?;
+        Ok(batch.into_iter().next().unwrap_or_default())
+    }
+
+    /// Embeds a batch of search prompts into 512-d L2-normalized vectors.
+    pub async fn embed_texts(&self, prompts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if prompts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_text_loaded().await?;
+
+        let mut guard = self.text_state.lock().expect("text_state mutex poisoned");
+        guard.last_used = Instant::now();
+        let tok = guard
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| EmbedError::Tokenizer("tokenizer not loaded".into()))?;
+        let encodings = tok
+            .encode(prompts.to_vec(), &EncodeOptions::default())
+            .wait()
+            .map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
+
+        // Left-pad and truncate to MAX_TEXT_TOKENS (matching Qwen3-Embedding-0.6B).
+        let batch = encodings.len();
+        let seq_len = encodings
+            .iter()
+            .map(|e| e.ids().len().min(MAX_TEXT_TOKENS))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut input_ids = Vec::with_capacity(batch * seq_len);
+        let mut attn_mask = Vec::with_capacity(batch * seq_len);
+        for enc in &encodings {
+            let ids = enc.ids();
+            let used = ids.len().min(MAX_TEXT_TOKENS);
+            let pad = seq_len.saturating_sub(used);
+            for _ in 0..pad {
+                input_ids.push(0_i64);
+                attn_mask.push(0_i64);
+            }
+            for &id in &ids[..used] {
+                input_ids.push(id as i64);
+                attn_mask.push(1_i64);
+            }
+        }
+
+        let ids_tensor = Tensor::from_array(([batch, seq_len], input_ids))
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+        let mask_tensor = Tensor::from_array(([batch, seq_len], attn_mask))
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+
+        let sess = guard
+            .session
+            .as_mut()
+            .ok_or_else(|| EmbedError::Onnx("text session not loaded".into()))?;
+        let outputs = sess
+            .run(ort::inputs![
+                "input_ids" => ids_tensor,
+                "attention_mask" => mask_tensor,
+            ])
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| EmbedError::Onnx(e.to_string()))?;
+        let dim = *shape.last().unwrap_or(&(EMBED_DIM as i64)) as usize;
+
+        let mut out = Vec::with_capacity(batch);
+        for row in data.chunks_exact(dim) {
+            let mut v = row.to_vec();
+            l2_normalize_in_place(&mut v);
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Runs a quick first-boot precision auto-benchmark comparing `int8` vs `fp32`
+    /// for BOTH the audio encoder AND (optionally) the search encoder on the host CPU.
+    pub async fn benchmark_precision(
+        models: &ModelPaths,
+        intra_threads: usize,
+        benchmark_text_fp32: bool,
+    ) -> Result<PrecisionBenchmarkResult> {
+        let dummy_wav = vec![0.0_f32; 10 * AUDIO_SAMPLE_RATE];
+
+        // 1. Audio encoder int8 vs fp32
+        let audio_int8_emb = RustVibeEmbedder::new(
+            models.clone(),
+            intra_threads,
+            ModelPrecision::Int8,
+            ModelPrecision::Int8,
+            0,
+        )?;
+        audio_int8_emb.ensure_audio_loaded().await?;
+        let t0 = Instant::now();
+        let _ = audio_int8_emb.embed_waveform(&dummy_wav).await?;
+        let audio_int8_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let (audio_precision, audio_fp32_ms) =
+            match models.ensure_audio_model(ModelPrecision::Fp32).await {
+                Ok(_) => {
+                    let audio_fp32_emb = RustVibeEmbedder::new(
+                        models.clone(),
+                        intra_threads,
+                        ModelPrecision::Fp32,
+                        ModelPrecision::Int8,
+                        0,
+                    )?;
+                    audio_fp32_emb.ensure_audio_loaded().await?;
+                    let t1 = Instant::now();
+                    let _ = audio_fp32_emb.embed_waveform(&dummy_wav).await?;
+                    let ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    let chosen = if ms < audio_int8_ms * 0.92 {
+                        ModelPrecision::Fp32
+                    } else {
+                        ModelPrecision::Int8
+                    };
+                    (chosen, Some(ms))
+                }
+                Err(_) => (ModelPrecision::Int8, None),
+            };
+
+        // 2. Search encoder int8 (and optional fp32 when host has >= 4 GB RAM)
+        let text_int8_emb = RustVibeEmbedder::new(
+            models.clone(),
+            intra_threads,
+            audio_precision,
+            ModelPrecision::Int8,
+            0,
+        )?;
+        text_int8_emb.ensure_text_loaded().await?;
+        let t2 = Instant::now();
+        let _ = text_int8_emb.embed_text("late night ambient piano").await?;
+        let text_int8_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let (text_precision, text_fp32_ms) = if benchmark_text_fp32 {
+            match models.ensure_text_model(ModelPrecision::Fp32).await {
+                Ok(_) => {
+                    let text_fp32_emb = RustVibeEmbedder::new(
+                        models.clone(),
+                        intra_threads,
+                        audio_precision,
+                        ModelPrecision::Fp32,
+                        0,
+                    )?;
+                    text_fp32_emb.ensure_text_loaded().await?;
+                    let t3 = Instant::now();
+                    let _ = text_fp32_emb.embed_text("late night ambient piano").await?;
+                    let ms = t3.elapsed().as_secs_f64() * 1000.0;
+                    let chosen = if ms < text_int8_ms * 0.92 {
+                        ModelPrecision::Fp32
+                    } else {
+                        ModelPrecision::Int8
+                    };
+                    (chosen, Some(ms))
+                }
+                Err(_) => (ModelPrecision::Int8, None),
+            }
+        } else {
+            (ModelPrecision::Int8, None)
+        };
+
+        Ok(PrecisionBenchmarkResult {
+            audio_precision,
+            audio_int8_ms,
+            audio_fp32_ms,
+            text_precision,
+            text_int8_ms,
+            text_fp32_ms,
+        })
+    }
+}
