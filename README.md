@@ -26,6 +26,10 @@ docker compose up -d
 
 Open `http://<your-host>:7878` and sign in with your Navidrome or Jellyfin account.
 
+### Automatic Model Upgrades (`v1.3` -> `v2`)
+
+On startup, Undertone checks `Divi19/vibe-embed` for `v2/config.json`. Once `v2` is published, restarting the container automatically activates `v2`, marks existing `v1.3` embeddings as pending so they are never mixed with `v2` queries, and re-indexes your library once in the background.
+
 ## Python SDK & CLI (`vibe-embed`)
 
 ```bash

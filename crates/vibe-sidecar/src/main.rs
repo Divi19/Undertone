@@ -26,6 +26,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open(&db_path)?;
 
     let model_paths = ModelPaths::new(cfg.data_dir.join("models"));
+    if let Err(e) = model_paths.ensure_manifest_resolved().await {
+        tracing::warn!(
+            err = %e,
+            version = %model_paths.model_version(),
+            "failed to resolve remote model manifest on startup; continuing with cached manifest"
+        );
+    }
+
     let embedder = RustVibeEmbedder::new(
         model_paths,
         cfg.index_threads,
@@ -49,8 +57,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_map_count: Arc::new(AtomicUsize::new(0)),
     };
 
+    let active_ver = state.active_model_version();
+    if let Ok(marked) = state.db.mark_stale_model_versions_pending(&active_ver)
+        && marked > 0
+    {
+        tracing::info!(
+            marked_pending = marked,
+            active_model_version = %active_ver,
+            "marked tracks from previous model version pending for re-index"
+        );
+    }
+
     if let Ok(n) = state.reload_index_cache(EMBED_DIM) {
-        tracing::info!(embedded_tracks = n, "loaded embeddings into RAM cache");
+        tracing::info!(
+            embedded_tracks = n,
+            model_version = %active_ver,
+            "loaded embeddings into RAM cache"
+        );
     }
 
     vibe_sidecar::scheduler::spawn_background_tasks(state.clone());

@@ -83,6 +83,10 @@ impl RustVibeEmbedder {
         self.models.model_version()
     }
 
+    pub async fn ensure_manifest_resolved(&self) -> Result<()> {
+        self.models.ensure_manifest_resolved().await
+    }
+
     fn build_session(&self, model_path: &Path) -> Result<Session> {
         Session::builder(&self.env)
             .map_err(|e| EmbedError::Onnx(e.to_string()))?

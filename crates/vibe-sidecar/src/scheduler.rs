@@ -299,7 +299,13 @@ pub async fn run_full_sync(state: &AppState) -> crate::Result<Option<SyncSummary
     }
     let _guard = ResetGuard(&state.sync_running);
 
+    if let Some(ref embedder) = state.embedder
+        && let Err(e) = embedder.ensure_manifest_resolved().await
+    {
+        tracing::warn!(err = %e, "manifest check before sync failed; continuing with active manifest");
+    }
     let model_version = state.active_model_version();
+    let _ = state.db.mark_stale_model_versions_pending(&model_version);
     let mut jellyfin_synced = 0_usize;
     if state.config.server_type == ServerType::Jellyfin {
         let jf = JellyfinClient::from_config(&state.config);
