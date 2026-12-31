@@ -80,7 +80,7 @@ class VibeRecommender:
         limit: int = 30,
         allowed_mask: Sequence[bool] | None = None,
         excluded_indices: Sequence[int] | None = None,
-        diversity_weight: float = 1.0,
+        diversity_weight: float = 2.0,
     ) -> list[int]:
         """Generates `Vibe Rediscover` targeting unheard tracks aligned with user taste."""
         kr_scores = self.index.fit_and_score_kernel_ridge(
@@ -93,8 +93,9 @@ class VibeRecommender:
             if (allowed_mask is None or allowed_mask[i]) and i not in excluded
         ]
         candidates.sort(key=lambda x: x[1], reverse=True)
+        pool_cap = min(500, max(limit * 4, 60))
         return self.index.dpp_rerank(
-            candidates[:500],
+            candidates[:pool_cap],
             k=limit,
             diversity_weight=diversity_weight,
             artist_ids=self.artist_ids,
