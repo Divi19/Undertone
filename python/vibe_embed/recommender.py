@@ -178,8 +178,9 @@ class VibeRecommender:
         )
         candidates = list(zip(pool_idx, fused))
         candidates.sort(key=lambda x: x[1], reverse=True)
+        dpp_pool = candidates[: max(limit * 3, 40)]
         return self.index.dpp_rerank(
-            candidates,
+            dpp_pool,
             k=limit,
             diversity_weight=diversity_weight,
             artist_ids=self.artist_ids,
@@ -224,8 +225,9 @@ class VibeRecommender:
         fused = py_fuse_prompt_and_taste(c_pool, t_pool, None, alpha=alpha)
         candidates = list(zip(pool_idx, fused))
         candidates.sort(key=lambda x: x[1], reverse=True)
+        dpp_pool = candidates[: max(limit * 3, 40)]
         return self.index.dpp_rerank(
-            candidates,
+            dpp_pool,
             k=limit,
             diversity_weight=diversity_weight,
             artist_ids=self.artist_ids,
