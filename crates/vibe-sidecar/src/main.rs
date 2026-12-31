@@ -51,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         embedder,
         http: reqwest::Client::new(),
         cache: Arc::new(RwLock::new(None)),
+        taste_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
         progress_tx,
         progress_rx,
         sync_running: Arc::new(AtomicBool::new(false)),
