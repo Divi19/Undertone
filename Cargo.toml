@@ -5,6 +5,7 @@ members = [
     "crates/vibe-py",
     "crates/vibe-embed-ort",
     "crates/vibe-sidecar",
+    "crates/navidrome-ndp",
 ]
 
 [workspace.package]

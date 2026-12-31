@@ -1,0 +1,45 @@
+{
+  "name": "undertone",
+  "author": "Divieleisch Ranjan",
+  "version": "1.0.0",
+  "description": "Multi-user scrobble/library sync, Vibe Mix playlist writer, and SonicSimilarity Smart Radio bridge for Undertone.",
+  "website": "https://github.com/Divi19/Undertone",
+  "permissions": {
+    "users": {
+      "reason": "Read authorized usernames so each user gets isolated taste models and playlists."
+    },
+    "library": {
+      "reason": "Respect per-user library permissions and access real track paths."
+    },
+    "scrobbleRetriever": {
+      "reason": "Fetch per-user timestamped scrobble history for time-decayed taste modeling."
+    },
+    "subsonicapi": {
+      "reason": "Read per-user stars, ratings, BPM tags, and write per-user Vibe Mix playlists."
+    },
+    "scheduler": {
+      "reason": "Run scheduled daily library sync and Vibe Mix playlist refreshes."
+    },
+    "http": {
+      "reason": "Communicate with the local Undertone sidecar container.",
+      "requiredHosts": ["*"]
+    }
+  },
+  "config": {
+    "sidecar_url": {
+      "type": "string",
+      "default": "http://undertone:7878",
+      "description": "Base URL of the Undertone sidecar."
+    },
+    "plugin_secret": {
+      "type": "string",
+      "default": "",
+      "description": "Shared secret matching SERVER_API_KEY in the Undertone sidecar."
+    },
+    "sync_cron": {
+      "type": "string",
+      "default": "0 4 * * *",
+      "description": "Cron schedule for syncing scrobbles and refreshing Vibe Mixes."
+    }
+  }
+}

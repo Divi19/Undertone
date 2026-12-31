@@ -1,0 +1,18 @@
+[package]
+name = "navidrome-ndp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Navidrome WASM (.ndp) multi-user bridge and SonicSimilarity plugin for Undertone"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+extism-pdk = "1.4"
+serde_json.workspace = true
