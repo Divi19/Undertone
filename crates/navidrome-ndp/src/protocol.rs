@@ -186,10 +186,14 @@ pub struct SidecarScrobbleItem {
     pub played_at: i64,
 }
 
+pub const UNDERTONE_PLAYLIST_TAG: &str = "[undertone]";
+pub const UNDERTONE_PLAYLIST_COMMENT: &str = "Managed by Undertone [undertone]";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarUserSync {
     pub user_key: String,
     pub library_ids: Vec<String>,
+    pub replace_libraries: bool,
     pub signals: Vec<SidecarSignalItem>,
     pub scrobbles: Vec<SidecarScrobbleItem>,
 }
@@ -275,8 +279,13 @@ pub fn parse_subsonic_search3_songs(raw_json: &str) -> Vec<NavidromeSong> {
     serde_json::from_value::<Vec<NavidromeSong>>(songs_val.clone()).unwrap_or_default()
 }
 
-/// Parses existing playlist `name -> id` map out of an OpenSubsonic `getPlaylists` JSON response.
-pub fn parse_subsonic_playlists(raw_json: &str) -> HashMap<String, String> {
+/// Parses existing Undertone-managed playlist `name -> id` map out of an OpenSubsonic
+/// `getPlaylists` JSON response, strictly requiring BOTH:
+/// 1. `owner` matches `owner_username` (case-insensitive)
+/// 2. `comment` contains `[undertone]`
+///
+/// This guarantees Undertone never overwrites a user's hand-curated playlist or another user's public playlist.
+pub fn parse_subsonic_playlists(raw_json: &str, owner_username: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return out;
@@ -289,7 +298,18 @@ pub fn parse_subsonic_playlists(raw_json: &str) -> HashMap<String, String> {
     else {
         return out;
     };
+    let expected_owner = owner_username.trim().to_lowercase();
     for item in arr {
+        let owner = item
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let comment = item.get("comment").and_then(|v| v.as_str()).unwrap_or("");
+        if owner != expected_owner || !comment.contains(UNDERTONE_PLAYLIST_TAG) {
+            continue;
+        }
         if let (Some(id), Some(name)) = (
             item.get("id").and_then(|v| v.as_str()),
             item.get("name").and_then(|v| v.as_str()),
@@ -298,6 +318,26 @@ pub fn parse_subsonic_playlists(raw_json: &str) -> HashMap<String, String> {
         }
     }
     out
+}
+
+/// Extracts the playlist `id` returned by OpenSubsonic `createPlaylist` JSON response.
+pub fn parse_created_playlist_id(raw_json: &str) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(raw_json).ok()?;
+    val.get("subsonic-response")
+        .and_then(|r| r.get("playlist"))
+        .and_then(|p| p.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Builds the `updatePlaylist` query string stamping `[undertone]` on a newly created playlist.
+pub fn build_tag_playlist_query(username: &str, playlist_id: &str) -> String {
+    format!(
+        "u={}&playlistId={}&comment={}",
+        url_encode_basic(username),
+        url_encode_basic(playlist_id),
+        url_encode_basic(UNDERTONE_PLAYLIST_COMMENT),
+    )
 }
 
 /// Converts Undertone sidecar `/api/similar_tracks` items to Navidrome `SonicSimilarityResponse`.
@@ -402,16 +442,26 @@ mod tests {
                 "status": "ok",
                 "playlists": {
                     "playlist": [
-                        {"id": "pl-9", "name": "Undertone Vibe Mix"}
+                        {"id": "pl-hand", "name": "Chill", "owner": "alice", "comment": "My hand-made list"},
+                        {"id": "pl-other", "name": "Chill", "owner": "bob", "comment": "Managed by Undertone [undertone]"},
+                        {"id": "pl-9", "name": "Undertone Vibe Mix", "owner": "Alice", "comment": "Managed by Undertone [undertone]"}
                     ]
                 }
             }
         }"#;
-        let map = parse_subsonic_playlists(pls);
+        let map = parse_subsonic_playlists(pls, "alice");
+        assert_eq!(map.get("Chill"), None);
         assert_eq!(
             map.get("Undertone Vibe Mix").map(String::as_str),
             Some("pl-9")
         );
+
+        let created = r#"{"subsonic-response":{"status":"ok","playlist":{"id":"pl-new"}}}"#;
+        assert_eq!(
+            parse_created_playlist_id(created).as_deref(),
+            Some("pl-new")
+        );
+        assert!(build_tag_playlist_query("alice", "pl-new").contains("%5Bundertone%5D"));
     }
 
     #[test]
