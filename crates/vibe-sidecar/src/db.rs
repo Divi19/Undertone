@@ -571,18 +571,36 @@ impl Database {
         Ok(rows)
     }
 
-    /// Loads all embedded (`embed_status = 'ok'`) tracks into memory as `(records, EmbeddingMatrix)`.
-    pub fn load_embedding_matrix(&self, dim: usize) -> Result<(Vec<TrackRecord>, EmbeddingMatrix)> {
+    /// Marks all tracks embedded with a different `model_version` as `'pending'` so an upgrade
+    /// (e.g. `v1.3` -> `v2`) immediately queues a clean one-time re-index.
+    pub fn mark_stale_model_versions_pending(&self, active_model_version: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let n = conn.execute(
+            "UPDATE tracks
+             SET embed_status = 'pending', model_version = ?1
+             WHERE model_version != ?1",
+            params![active_model_version],
+        )?;
+        Ok(n)
+    }
+
+    /// Loads all embedded (`embed_status = 'ok'`) tracks matching `active_model_version`
+    /// into memory as `(records, EmbeddingMatrix)` so search never mixes vectors across model versions.
+    pub fn load_embedding_matrix(
+        &self,
+        dim: usize,
+        active_model_version: &str,
+    ) -> Result<(Vec<TrackRecord>, EmbeddingMatrix)> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, server_item_id, library_id, title, artist, album, bpm, qb_log_z, qb_active, map_x, map_y, embedding
              FROM tracks
-             WHERE embed_status = 'ok' AND embedding IS NOT NULL
+             WHERE embed_status = 'ok' AND embedding IS NOT NULL AND model_version = ?1
              ORDER BY id ASC",
         )?;
         let mut records = Vec::new();
         let mut flat = Vec::new();
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![active_model_version], |row| {
             let blob: Vec<u8> = row.get(11)?;
             Ok((
                 TrackRecord {

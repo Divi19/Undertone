@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(final_prog.failed, 1);
         assert_eq!(final_prog.path_stats.tier1_hits, 1);
 
-        let (records, matrix) = db.load_embedding_matrix(4).unwrap();
+        let (records, matrix) = db.load_embedding_matrix(4, "v1.3").unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(matrix.num_rows(), 1);
         assert_eq!(records[0].bpm, Some(120.0));

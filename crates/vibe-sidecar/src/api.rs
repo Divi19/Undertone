@@ -66,9 +66,11 @@ impl AppState {
             .map(|e| e.model_version().to_string())
             .unwrap_or_else(|| DEFAULT_MODEL_VERSION.to_string())
     }
-    /// Reloads all `embed_status = 'ok'` vectors from SQLite into the lock-free `Arc<CachedIndex>`.
+    /// Reloads all `embed_status = 'ok'` vectors matching `active_model_version()`
+    /// from SQLite into the lock-free `Arc<CachedIndex>`.
     pub fn reload_index_cache(&self, dim: usize) -> crate::Result<usize> {
-        let (records, matrix) = self.db.load_embedding_matrix(dim)?;
+        let active_ver = self.active_model_version();
+        let (records, matrix) = self.db.load_embedding_matrix(dim, &active_ver)?;
         let mut track_id_to_row = HashMap::with_capacity(records.len());
         let mut server_id_to_row = HashMap::with_capacity(records.len());
         for (row, rec) in records.iter().enumerate() {
@@ -1599,5 +1601,111 @@ mod tests {
             state.db.get_user_libraries("alice").unwrap(),
             vec!["lib1".to_string(), "lib2".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn v2_transition_clears_v13_cache_marks_pending_and_blocks_mixed_search() {
+        let dir = tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(models_dir.join("v2")).unwrap();
+        std::fs::write(
+            models_dir.join("v2/config.json"),
+            r#"{
+                "version": "v2",
+                "audio": {
+                    "input_shape": "[windows, samples]",
+                    "files": { "full": "audio_encoder.onnx", "8-bit": "audio_encoder_int8.onnx" }
+                },
+                "text": {
+                    "prompt": "query: ",
+                    "max_tokens": 192,
+                    "files": { "8-bit": "text_encoder_int8.onnx", "full": "text_encoder.onnx" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let tid = db
+            .upsert_track(&TrackUpsert {
+                server_type: "navidrome".into(),
+                server_item_id: "s-v13".into(),
+                library_id: "lib1".into(),
+                file_path: None,
+                mtime_ns: None,
+                file_size: None,
+                title: Some("Old Track".into()),
+                artist: Some("Old Artist".into()),
+                album: None,
+                genre: None,
+                year: None,
+                duration_sec: None,
+                bpm: None,
+                model_version: "v1.3".into(),
+            })
+            .unwrap();
+        db.save_embedding(tid, &[1.0, 0.0, 0.0, 0.0], "v1.3", 100)
+            .unwrap();
+        db.set_user_libraries("alice", &["lib1".into()]).unwrap();
+
+        let model_paths = vibe_embed_ort::models::ModelPaths::new(&models_dir);
+        assert_eq!(model_paths.model_version(), "v2");
+        let embedder = RustVibeEmbedder::new(
+            model_paths,
+            1,
+            vibe_embed_ort::models::ModelPrecision::Int8,
+            vibe_embed_ort::models::ModelPrecision::Int8,
+            0,
+        )
+        .unwrap();
+
+        let cfg = SidecarConfig {
+            server_type: ServerType::Navidrome,
+            server_url: "http://127.0.0.1:4533".into(),
+            server_api_key: "secret".into(),
+            navidrome_user: None,
+            navidrome_password: None,
+            music_path_map: vec![],
+            session_secret: [5_u8; 32],
+            sync_on_start: false,
+            schedule_cron: "0 4 * * *".into(),
+            index_threads: 1,
+            data_dir: dir.path().to_path_buf(),
+            music_dir: dir.path().to_path_buf(),
+            port: 7878,
+        };
+        let (tx, rx) = watch::channel(IndexProgress::default());
+        let state = AppState {
+            config: Arc::new(cfg),
+            db,
+            embedder: Some(Arc::new(embedder)),
+            http: reqwest::Client::new(),
+            cache: Arc::new(RwLock::new(None)),
+            progress_tx: tx,
+            progress_rx: rx,
+            sync_running: Arc::new(AtomicBool::new(false)),
+            last_map_count: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // 1. Even BEFORE marking stale tracks pending, load_embedding_matrix refuses v1.3 rows on v2
+        assert_eq!(state.reload_index_cache(4).unwrap(), 0);
+
+        // 2. Startup marks every v1.3 track pending for immediate re-indexing
+        assert_eq!(state.db.mark_stale_model_versions_pending("v2").unwrap(), 1);
+        assert_eq!(state.db.pending_tracks(10).unwrap().len(), 1);
+
+        // 3. Cached search matrix has 0 v1.3 vectors (and similar_tracks returns 404, never v1.3 data)
+        let app = build_router(state.clone());
+        let token = sign_session("alice", "Alice", &state.config.session_secret).unwrap();
+        let resp = app
+            .oneshot(
+                Request::get("/api/similar_tracks?item_id=s-v13&n=5")
+                    .header(header::COOKIE, format!("undertone_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }
