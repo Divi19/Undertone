@@ -28,6 +28,10 @@ pub struct SmartRadioConfig {
     pub bpm_weight: f32,
     /// Octave-folded log2-BPM Gaussian width (`sigma ~= 0.05`, ~±3.5% tempo).
     pub bpm_sigma: f32,
+    /// Rolling track window for artist diversity capping (`0` disables artist capping).
+    pub artist_window: usize,
+    /// Maximum tracks by the same artist allowed inside `artist_window` (default `1`).
+    pub max_per_artist_in_window: usize,
 }
 
 impl Default for SmartRadioConfig {
@@ -43,6 +47,8 @@ impl Default for SmartRadioConfig {
             repulsion_window: 10,
             bpm_weight: 0.08,
             bpm_sigma: 0.05,
+            artist_window: 5,
+            max_per_artist_in_window: 1,
         }
     }
 }
@@ -83,6 +89,31 @@ pub fn smart_radio_sequence(
     allowed_mask: Option<&[bool]>,
     config: SmartRadioConfig,
 ) -> Result<Vec<usize>> {
+    smart_radio_sequence_with_artists(
+        matrix,
+        seed_history,
+        steps,
+        taste_scores,
+        bpms,
+        None,
+        allowed_mask,
+        config,
+    )
+}
+
+/// Generates a Smart Radio sequence with optional per-track `artist_ids` for rolling
+/// artist-window diversity capping (`config.artist_window` / `config.max_per_artist_in_window`).
+#[allow(clippy::too_many_arguments)]
+pub fn smart_radio_sequence_with_artists(
+    matrix: &EmbeddingMatrix,
+    seed_history: &[usize],
+    steps: usize,
+    taste_scores: Option<&[f32]>,
+    bpms: Option<&[Option<f32>]>,
+    artist_ids: Option<&[u64]>,
+    allowed_mask: Option<&[bool]>,
+    config: SmartRadioConfig,
+) -> Result<Vec<usize>> {
     let n = matrix.num_rows();
     if seed_history.is_empty() {
         return Err(CoreError::InvalidArgument(
@@ -113,6 +144,15 @@ pub fn smart_radio_sequence(
             context: "bpms",
             expected: n,
             actual: b.len(),
+        });
+    }
+    if let Some(aids) = artist_ids
+        && aids.len() != n
+    {
+        return Err(CoreError::LengthMismatch {
+            context: "artist_ids",
+            expected: n,
+            actual: aids.len(),
         });
     }
     if let Some(mask) = allowed_mask
@@ -165,11 +205,18 @@ pub fn smart_radio_sequence(
         let cur_bpm = bpms.and_then(|b| b[cur_idx]);
         let rep_start = history.len().saturating_sub(config.repulsion_window);
         let recent_slice = &history[rep_start..];
+        let art_start = history.len().saturating_sub(config.artist_window);
+        let recent_artist_slice = &history[art_start..];
 
-        // First pass: candidates strictly inside the cosine similarity band [min_sim, max_sim].
-        // Second pass fallback: relax band if no tracks lie inside it.
-        let mut best_in_band: Option<(usize, f32)> = None;
-        let mut best_fallback: Option<(usize, f32)> = None;
+        // Priority order:
+        // 1. In cosine band AND passes artist-window cap
+        // 2. Outside cosine band AND passes artist-window cap
+        // 3. In cosine band (relaxing artist cap)
+        // 4. Global fallback
+        let mut best_in_band_diverse: Option<(usize, f32)> = None;
+        let mut best_fallback_diverse: Option<(usize, f32)> = None;
+        let mut best_in_band_any: Option<(usize, f32)> = None;
+        let mut best_fallback_any: Option<(usize, f32)> = None;
 
         for i in 0..n {
             if played.contains(&i) {
@@ -180,6 +227,18 @@ pub fn smart_radio_sequence(
             {
                 continue;
             }
+            let artist_ok = match artist_ids {
+                Some(aids) if config.artist_window > 0 && config.max_per_artist_in_window > 0 => {
+                    let aid = aids[i];
+                    let cnt = recent_artist_slice
+                        .iter()
+                        .filter(|&&h| aids[h] == aid)
+                        .count();
+                    cnt < config.max_per_artist_in_window
+                }
+                _ => true,
+            };
+
             let xi = matrix.row(i);
             let sim_cur = dot(x_t, xi);
             let sim_target = dot(&p_next, xi);
@@ -196,7 +255,6 @@ pub fn smart_radio_sequence(
             let base_score = sim_target + taste - config.repulsion_weight * max_recent_sim;
 
             if sim_cur >= config.min_sim && sim_cur <= config.max_sim {
-                // BPM tie-breaker applies strictly inside the cosine band.
                 let bpm_bonus = octave_folded_bpm_bonus(
                     cur_bpm,
                     bpms.and_then(|b| b[i]),
@@ -204,15 +262,27 @@ pub fn smart_radio_sequence(
                     config.bpm_sigma,
                 );
                 let total = base_score + bpm_bonus;
-                if best_in_band.is_none_or(|(_, bs)| total > bs) {
-                    best_in_band = Some((i, total));
+                if artist_ok && best_in_band_diverse.is_none_or(|(_, bs)| total > bs) {
+                    best_in_band_diverse = Some((i, total));
                 }
-            } else if best_fallback.is_none_or(|(_, bs)| base_score > bs) {
-                best_fallback = Some((i, base_score));
+                if best_in_band_any.is_none_or(|(_, bs)| total > bs) {
+                    best_in_band_any = Some((i, total));
+                }
+            } else {
+                if artist_ok && best_fallback_diverse.is_none_or(|(_, bs)| base_score > bs) {
+                    best_fallback_diverse = Some((i, base_score));
+                }
+                if best_fallback_any.is_none_or(|(_, bs)| base_score > bs) {
+                    best_fallback_any = Some((i, base_score));
+                }
             }
         }
 
-        let Some((next_idx, _)) = best_in_band.or(best_fallback) else {
+        let Some((next_idx, _)) = best_in_band_diverse
+            .or(best_fallback_diverse)
+            .or(best_in_band_any)
+            .or(best_fallback_any)
+        else {
             break;
         };
 
@@ -277,5 +347,29 @@ mod tests {
         .unwrap();
         assert_eq!(seq[0], 2);
         assert_eq!(seq[1], 1);
+    }
+
+    #[test]
+    fn smart_radio_respects_artist_window_cap() {
+        let raw = vec![
+            1.0, 0.0, 0.0, // 0: seed (artist 1)
+            0.90, 0.435, 0.0, // 1: closest, same artist 1
+            0.85, 0.526, 0.0, // 2: slightly farther, different artist 2
+            0.82, 0.572, 0.0, // 3: different artist 3
+        ];
+        let mat = EmbeddingMatrix::from_flat(raw, 4, 3).unwrap();
+        let artists = vec![1, 1, 2, 3];
+        let seq = smart_radio_sequence_with_artists(
+            &mat,
+            &[0],
+            2,
+            None,
+            None,
+            Some(&artists),
+            None,
+            SmartRadioConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(seq, vec![2, 3]);
     }
 }

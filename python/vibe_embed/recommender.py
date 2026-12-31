@@ -109,15 +109,20 @@ class VibeRecommender:
         taste_scores: Sequence[float] | None = None,
         allowed_mask: Sequence[bool] | None = None,
         bpm_weight: float = 0.08,
+        artist_window: int = 5,
+        max_per_artist_in_window: int = 1,
     ) -> list[int]:
-        """Generates a smooth Smart Radio sequence with optional BPM-tag tie-breaking."""
+        """Generates a smooth Smart Radio sequence with optional BPM-tag tie-breaking and artist cap."""
         return self.index.smart_radio(
             seed_history=seed_history,
             steps=steps,
             taste_scores=taste_scores,
             bpms=self.bpms,
             allowed_mask=allowed_mask,
+            artist_ids=self.artist_ids,
             bpm_weight=bpm_weight,
+            artist_window=artist_window,
+            max_per_artist_in_window=max_per_artist_in_window,
         )
 
     def steerable_prompt_search(

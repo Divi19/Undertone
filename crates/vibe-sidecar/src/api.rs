@@ -27,11 +27,11 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::WatchStream;
 use vibe_core::clustering::{PositiveItem, ward_cluster_medoids};
 use vibe_core::diversity::{DiversityConstraints, dpp_rerank};
-use vibe_core::fusion::{filter_clip_candidates, parse_negation_prompt};
-use vibe_core::hubness::{DisGalleryStats, apply_dis_text_scores};
+use vibe_core::fusion::{extract_negation_terms, filter_clip_candidates};
+use vibe_core::hubness::{DisGalleryStats, MIN_DIS_BANK_SIZE, apply_dis_text_scores_checked};
 use vibe_core::kernel_ridge::{KernelRidgeConfig, KernelRidgeModel, ObservedInteraction};
 use vibe_core::matrix::{EmbeddingMatrix, dot, top_k_from_scores};
-use vibe_core::radio::{SmartRadioConfig, smart_radio_sequence};
+use vibe_core::radio::{SmartRadioConfig, smart_radio_sequence_with_artists};
 use vibe_embed_ort::audio::MAX_UPLOAD_BYTES;
 use vibe_embed_ort::embedder::{EMBED_DIM, RustVibeEmbedder};
 use vibe_embed_ort::models::DEFAULT_MODEL_VERSION;
@@ -381,18 +381,16 @@ async fn search_text(
         return Json(serde_json::json!({ "candidates": [] })).into_response();
     };
 
-    let (pos_parsed, mut neg_terms) = parse_negation_prompt(&req.prompt);
+    // Keep the full prompt intact for Qwen3-backed vibe-embed (preserves native negation
+    // understanding) while also extracting negative concepts for the score-space hinge penalty.
+    let mut neg_terms = extract_negation_terms(&req.prompt);
     if let Some(extra_neg) = &req.negative_prompt {
         let trimmed = extra_neg.trim();
         if !trimmed.is_empty() {
             neg_terms.push(trimmed.to_string());
         }
     }
-    let pos_query = if pos_parsed.is_empty() {
-        req.prompt.clone()
-    } else {
-        pos_parsed
-    };
+    let pos_query = req.prompt.trim().to_string();
 
     let prompt_vec = match embedder.embed_text(&pos_query).await {
         Ok(v) => v,
@@ -409,9 +407,11 @@ async fn search_text(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    // Apply QB-Norm DIS strictly to text queries when hubness skewness is positive.
+    // Apply QB-Norm DIS strictly to text queries when hubness skewness is positive
+    // AND the querybank has at least MIN_DIS_BANK_SIZE in-domain prompts.
     let prompt_scores = if let Some(ref dis) = cached.dis_stats {
-        apply_dis_text_scores(&raw_prompt, dis, 0.5).unwrap_or(raw_prompt)
+        apply_dis_text_scores_checked(&raw_prompt, dis, 0.5, MIN_DIS_BANK_SIZE)
+            .unwrap_or(raw_prompt)
     } else {
         raw_prompt
     };
@@ -650,16 +650,31 @@ async fn get_radio(
     }
     let taste = state.compute_user_taste_scores(&user.user_key, &cached, &allowed);
     let bpms: Vec<Option<f32>> = cached.records.iter().map(|r| r.bpm).collect();
+    let artist_ids: Vec<u64> = cached
+        .records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            match &r.artist {
+                Some(a) if !a.trim().is_empty() => a.trim().to_lowercase().hash(&mut h),
+                _ => i.hash(&mut h),
+            }
+            h.finish()
+        })
+        .collect();
     let cfg = SmartRadioConfig {
         bpm_weight: params.bpm_weight,
         ..SmartRadioConfig::default()
     };
-    let seq = smart_radio_sequence(
+    let seq = smart_radio_sequence_with_artists(
         &cached.matrix,
         &[seed_row],
         params.steps.clamp(1, 100),
         taste.as_deref(),
         Some(&bpms),
+        Some(&artist_ids),
         Some(&allowed),
         cfg,
     )

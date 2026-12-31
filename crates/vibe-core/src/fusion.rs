@@ -71,6 +71,15 @@ pub fn parse_negation_prompt(prompt: &str) -> (String, Vec<String>) {
     (positive_parts.join(", "), negative_terms)
 }
 
+/// Extracts negative concepts (`"no vocals"`, `"without drums"`, `"-vocals"`)
+/// without stripping them from the original prompt.
+///
+/// Recommended for Qwen3-backed `vibe-embed` models that understand negation natively
+/// in the positive prompt, reinforced by a gentle score-space hinge penalty.
+pub fn extract_negation_terms(prompt: &str) -> Vec<String> {
+    parse_negation_prompt(prompt).1
+}
+
 /// Combines prompt (or clip) relevance, user taste, and optional negative-concept
 /// similarity in standardized z-score space (convex combination + hinge negation penalty).
 ///
@@ -157,6 +166,10 @@ mod tests {
         let (pos2, neg2) = parse_negation_prompt("chill acoustic guitar no singing");
         assert_eq!(pos2, "chill acoustic guitar");
         assert_eq!(neg2, vec!["singing"]);
+        assert_eq!(
+            extract_negation_terms("chill acoustic guitar no singing"),
+            vec!["singing"]
+        );
     }
 
     #[test]
