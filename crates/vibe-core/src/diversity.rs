@@ -70,15 +70,15 @@ pub fn dpp_rerank(
     let target = k.min(m);
     let win = window_size.max(1);
 
-    // Shift relevance scores to positive quality weights q_i = exp(theta * (s_i - s_max))
-    let max_s = pool
-        .iter()
-        .map(|(_, s)| *s)
-        .fold(f32::NEG_INFINITY, f32::max);
+    // Standardize pool scores before exponentiating so `diversity_weight` behaves
+    // consistently across cosine, Kernel Ridge, and fused z-score inputs.
+    let raw_scores: Vec<f32> = pool.iter().map(|(_, s)| *s).collect();
+    let z_scores = crate::matrix::zscore(&raw_scores);
+    let max_z = z_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let theta = diversity_weight.clamp(0.05, 10.0) as f64;
-    let q: Vec<f64> = pool
+    let q: Vec<f64> = z_scores
         .iter()
-        .map(|(_, s)| (theta * (*s as f64 - max_s as f64)).exp())
+        .map(|&z| (theta * (z as f64 - max_z as f64)).exp())
         .collect();
 
     // Guaranteed PSD [0, 1] similarity: S_ij = (1 + cos(x_i, x_j)) / 2.
