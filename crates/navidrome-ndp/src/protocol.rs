@@ -2,6 +2,7 @@
 //! and the Undertone sidecar (`/api/v1/plugin/*` and `/api/similar_tracks`).
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginConfig {
@@ -20,6 +21,96 @@ impl Default for PluginConfig {
     }
 }
 
+/// Navidrome `SongRef` matching `nd-pdk-types::SongRef`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SongRef {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub artist: String,
+}
+
+/// Navidrome `GetSonicSimilarTracksRequest` (`nd_get_sonic_similar_tracks`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetSonicSimilarTracksRequest {
+    #[serde(default)]
+    pub song: SongRef,
+    #[serde(default = "default_count")]
+    pub count: usize,
+}
+
+/// Navidrome `FindSonicPathRequest` (`nd_find_sonic_path`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindSonicPathRequest {
+    #[serde(default)]
+    pub start_song: SongRef,
+    #[serde(default)]
+    pub end_song: SongRef,
+    #[serde(default = "default_path_count")]
+    pub count: usize,
+}
+
+/// Navidrome `SonicMatch` & `SonicSimilarityResponse`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SonicMatch {
+    pub song: SongRef,
+    pub similarity: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SonicSimilarityResponse {
+    pub matches: Vec<SonicMatch>,
+}
+
+/// Navidrome `SimilarSongsByTrackRequest` & `SimilarSongsResponse` (`MetadataAgent`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarSongsByTrackRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default = "default_count")]
+    pub count: usize,
+    #[serde(default)]
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarSongsResponse {
+    pub songs: Vec<SongRef>,
+}
+
+/// Navidrome `SchedulerCallbackRequest` (`nd_scheduler_callback`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerCallbackRequest {
+    #[serde(default)]
+    pub schedule_id: String,
+    #[serde(default)]
+    pub payload: String,
+    #[serde(default)]
+    pub is_recurring: bool,
+}
+
+fn default_count() -> usize {
+    20
+}
+
+fn default_path_count() -> usize {
+    5
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NavidromeSong {
     pub id: String,
@@ -33,7 +124,7 @@ pub struct NavidromeSong {
     pub size: Option<i64>,
     pub bpm: Option<i64>,
     #[serde(rename = "libraryId")]
-    pub library_id: Option<String>,
+    pub library_id: Option<serde_json::Value>,
     #[serde(rename = "playCount", default)]
     pub play_count: i64,
     pub starred: Option<String>,
@@ -99,27 +190,27 @@ pub struct SidecarPlaylistsResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct SonicSimilarRequest {
-    #[serde(alias = "trackId", alias = "id")]
-    pub track_id: String,
-    #[serde(default = "default_count")]
-    pub count: usize,
-}
-
-fn default_count() -> usize {
-    20
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SonicTrackResult {
-    pub id: String,
+pub struct SidecarSimilarItem {
+    pub item_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
     pub distance: f32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct SidecarSimilarItem {
-    pub item_id: String,
-    pub distance: f32,
+pub struct SidecarPathResponse {
+    #[serde(default)]
+    pub path: Vec<String>,
+}
+
+fn library_id_to_string(v: &Option<serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => "default".to_string(),
+    }
 }
 
 /// Converts a Navidrome OpenSubsonic song object into a sidecar track upsert payload.
@@ -132,11 +223,7 @@ pub fn to_sidecar_track(song: &NavidromeSong, model_version: &str) -> SidecarTra
     SidecarTrackPayload {
         server_type: "navidrome".to_string(),
         server_item_id: song.id.clone(),
-        library_id: song
-            .library_id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "default".to_string()),
+        library_id: library_id_to_string(&song.library_id),
         file_path: song.path.clone(),
         file_size: song.size,
         title: song.title.clone(),
@@ -150,26 +237,82 @@ pub fn to_sidecar_track(song: &NavidromeSong, model_version: &str) -> SidecarTra
     }
 }
 
-/// Builds the form-encoded query string for `createPlaylist.view` as a specific user.
+/// Parses the `song` array out of an OpenSubsonic `search3` JSON response.
+pub fn parse_subsonic_search3_songs(raw_json: &str) -> Vec<NavidromeSong> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(songs_val) = val
+        .get("subsonic-response")
+        .and_then(|r| r.get("searchResult3"))
+        .and_then(|s| s.get("song"))
+    else {
+        return Vec::new();
+    };
+    serde_json::from_value::<Vec<NavidromeSong>>(songs_val.clone()).unwrap_or_default()
+}
+
+/// Parses existing playlist `name -> id` map out of an OpenSubsonic `getPlaylists` JSON response.
+pub fn parse_subsonic_playlists(raw_json: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return out;
+    };
+    let Some(arr) = val
+        .get("subsonic-response")
+        .and_then(|r| r.get("playlists"))
+        .and_then(|p| p.get("playlist"))
+        .and_then(|a| a.as_array())
+    else {
+        return out;
+    };
+    for item in arr {
+        if let (Some(id), Some(name)) = (
+            item.get("id").and_then(|v| v.as_str()),
+            item.get("name").and_then(|v| v.as_str()),
+        ) {
+            out.insert(name.to_string(), id.to_string());
+        }
+    }
+    out
+}
+
+/// Converts Undertone sidecar `/api/similar_tracks` items to Navidrome `SonicSimilarityResponse`.
+pub fn to_sonic_similarity_response(items: Vec<SidecarSimilarItem>) -> SonicSimilarityResponse {
+    let matches = items
+        .into_iter()
+        .map(|i| SonicMatch {
+            song: SongRef {
+                id: i.item_id,
+                name: i.title.unwrap_or_default(),
+                artist: i.author.unwrap_or_default(),
+            },
+            similarity: (1.0 - f64::from(i.distance)).clamp(0.0, 1.0),
+        })
+        .collect();
+    SonicSimilarityResponse { matches }
+}
+
+/// Builds the query string for `createPlaylist` as a specific user.
 pub fn build_create_playlist_query(
     username: &str,
     name: &str,
     existing_playlist_id: Option<&str>,
     song_ids: &[String],
 ) -> String {
-    let mut parts = vec![format!("u={username}")];
+    let mut parts = vec![format!("u={}", url_encode_basic(username))];
     if let Some(pid) = existing_playlist_id {
-        parts.push(format!("playlistId={pid}"));
+        parts.push(format!("playlistId={}", url_encode_basic(pid)));
     } else {
         parts.push(format!("name={}", url_encode_basic(name)));
     }
     for sid in song_ids {
-        parts.push(format!("songId={sid}"));
+        parts.push(format!("songId={}", url_encode_basic(sid)));
     }
     parts.join("&")
 }
 
-fn url_encode_basic(s: &str) -> String {
+pub fn url_encode_basic(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -188,7 +331,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_navidrome_song_with_bpm_sanitization_and_library_id() {
+    fn converts_navidrome_song_with_bpm_sanitization_and_numeric_library_id() {
         let song = NavidromeSong {
             id: "tr-1".into(),
             title: Some("Night Drive".into()),
@@ -200,18 +343,65 @@ mod tests {
             path: Some("/data/music/Synth/Neon/01.flac".into()),
             size: Some(24_000_000),
             bpm: Some(0), // OpenSubsonic 0 == missing
-            library_id: Some("lib-2".into()),
+            library_id: Some(serde_json::json!(2)),
             play_count: 7,
             starred: Some("2026-12-01T00:00:00Z".into()),
             user_rating: 5,
         };
         let payload = to_sidecar_track(&song, "v1.3");
         assert_eq!(payload.bpm, None);
-        assert_eq!(payload.library_id, "lib-2");
+        assert_eq!(payload.library_id, "2");
         assert_eq!(
             payload.file_path.as_deref(),
             Some("/data/music/Synth/Neon/01.flac")
         );
+    }
+
+    #[test]
+    fn parses_search3_and_get_playlists_responses() {
+        let search3 = r#"{
+            "subsonic-response": {
+                "status": "ok",
+                "searchResult3": {
+                    "song": [
+                        {"id": "s1", "title": "Track 1", "artist": "Art", "bpm": 124, "libraryId": 1, "playCount": 3}
+                    ]
+                }
+            }
+        }"#;
+        let songs = parse_subsonic_search3_songs(search3);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, "s1");
+        assert_eq!(songs[0].bpm, Some(124));
+
+        let pls = r#"{
+            "subsonic-response": {
+                "status": "ok",
+                "playlists": {
+                    "playlist": [
+                        {"id": "pl-9", "name": "Undertone Vibe Mix"}
+                    ]
+                }
+            }
+        }"#;
+        let map = parse_subsonic_playlists(pls);
+        assert_eq!(
+            map.get("Undertone Vibe Mix").map(String::as_str),
+            Some("pl-9")
+        );
+    }
+
+    #[test]
+    fn converts_sidecar_similar_items_to_sonic_similarity_response() {
+        let resp = to_sonic_similarity_response(vec![SidecarSimilarItem {
+            item_id: "s2".into(),
+            title: Some("Song 2".into()),
+            author: Some("Artist B".into()),
+            distance: 0.12,
+        }]);
+        assert_eq!(resp.matches.len(), 1);
+        assert_eq!(resp.matches[0].song.id, "s2");
+        assert!((resp.matches[0].similarity - 0.88).abs() < 1e-5);
     }
 
     #[test]
