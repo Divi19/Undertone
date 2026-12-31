@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/vibe-core",
+    "crates/vibe-py",
 ]
 
 [workspace.package]
