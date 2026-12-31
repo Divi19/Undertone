@@ -146,12 +146,9 @@ pub async fn verify_media_server_credentials(
             let url = format!("{}/rest/ping.view", config.server_url);
             let mut params = subsonic_auth_params(username, password);
             params.push(("f".into(), "json".into()));
-            let resp = client
-                .get(&url)
-                .query(&params)
-                .send()
-                .await
-                .map_err(|e| SidecarError::Other(format!("Navidrome ping failed: {e}")))?;
+            let resp = client.get(&url).query(&params).send().await.map_err(|e| {
+                SidecarError::Other(format!("Navidrome ping failed: {}", e.without_url()))
+            })?;
 
             if !resp.status().is_success() {
                 return Err(SidecarError::Other("Invalid Navidrome credentials".into()));
@@ -179,7 +176,7 @@ pub async fn verify_media_server_credentials(
                 }))
                 .send()
                 .await
-                .map_err(|e| SidecarError::Other(format!("Jellyfin auth failed: {e}")))?;
+                .map_err(|e| SidecarError::Other(format!("Jellyfin auth failed: {}", e.without_url())))?;
 
             if !resp.status().is_success() {
                 return Err(SidecarError::Other("Invalid Jellyfin credentials".into()));
