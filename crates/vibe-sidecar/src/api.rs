@@ -46,6 +46,8 @@ pub struct CachedIndex {
     pub dis_stats: Option<DisGalleryStats>,
 }
 
+pub const MAX_TASTE_OBSERVATIONS: usize = 2_000;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<SidecarConfig>,
@@ -53,6 +55,7 @@ pub struct AppState {
     pub embedder: Option<Arc<RustVibeEmbedder>>,
     pub http: reqwest::Client,
     pub cache: Arc<RwLock<Option<Arc<CachedIndex>>>>,
+    pub taste_cache: Arc<RwLock<HashMap<String, Vec<f32>>>>,
     pub progress_tx: watch::Sender<IndexProgress>,
     pub progress_rx: watch::Receiver<IndexProgress>,
     pub sync_running: Arc<AtomicBool>,
@@ -86,7 +89,18 @@ impl AppState {
             dis_stats: None,
         });
         *self.cache.write().expect("cache lock poisoned") = Some(cached);
+        self.taste_cache
+            .write()
+            .expect("taste_cache lock poisoned")
+            .clear();
         Ok(count)
+    }
+
+    pub fn invalidate_user_taste_cache(&self, user_key: &str) {
+        self.taste_cache
+            .write()
+            .expect("taste_cache lock poisoned")
+            .remove(user_key);
     }
 
     fn require_user(&self, headers: &HeaderMap) -> std::result::Result<SessionUser, StatusCode> {
@@ -116,8 +130,21 @@ impl AppState {
         cached: &CachedIndex,
         allowed_mask: &[bool],
     ) -> Option<Vec<f32>> {
+        if let Some(hit) = self
+            .taste_cache
+            .read()
+            .expect("taste_cache lock poisoned")
+            .get(user_key)
+            .cloned()
+            && hit.len() == cached.records.len()
+        {
+            return Some(hit);
+        }
+
         let signals = self.db.get_user_signals(user_key).ok()?;
-        let mut obs = Vec::new();
+        let mut priority_obs: Vec<(i64, i64, ObservedInteraction)> = Vec::new();
+        let mut play_only_obs: Vec<(i64, i64, ObservedInteraction)> = Vec::new();
+
         for s in signals {
             let Some(&row) = cached.track_id_to_row.get(&s.track_id) else {
                 continue;
@@ -125,12 +152,17 @@ impl AppState {
             if !allowed_mask[row] {
                 continue;
             }
+            let recency = s.last_played_at.unwrap_or(0);
             if s.disliked {
-                obs.push(ObservedInteraction {
-                    track_idx: row,
-                    reward: -2.0,
-                    confidence: 3.0,
-                });
+                priority_obs.push((
+                    recency,
+                    s.play_count,
+                    ObservedInteraction {
+                        track_idx: row,
+                        reward: -2.0,
+                        confidence: 3.0,
+                    },
+                ));
                 continue;
             }
             let mut reward = 0.0_f32;
@@ -155,16 +187,42 @@ impl AppState {
                 conf += 0.8;
             }
             if reward.abs() > 1e-4 {
-                obs.push(ObservedInteraction {
-                    track_idx: row,
-                    reward,
-                    confidence: conf,
-                });
+                let item = (
+                    recency,
+                    s.play_count,
+                    ObservedInteraction {
+                        track_idx: row,
+                        reward,
+                        confidence: conf,
+                    },
+                );
+                if s.starred || s.user_rating > 0 {
+                    priority_obs.push(item);
+                } else {
+                    play_only_obs.push(item);
+                }
             }
         }
-        if obs.is_empty() {
+        if priority_obs.is_empty() && play_only_obs.is_empty() {
             return None;
         }
+
+        // Always keep every star, rating, and dislike first, then fill up to MAX_TASTE_OBSERVATIONS
+        // with the most recently played songs so Cholesky stays bounded in RAM & CPU time.
+        priority_obs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        play_only_obs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut obs: Vec<ObservedInteraction> = Vec::with_capacity(
+            (priority_obs.len() + play_only_obs.len()).min(MAX_TASTE_OBSERVATIONS),
+        );
+        for (_, _, o) in priority_obs.into_iter().take(MAX_TASTE_OBSERVATIONS) {
+            obs.push(o);
+        }
+        let remaining = MAX_TASTE_OBSERVATIONS.saturating_sub(obs.len());
+        for (_, _, o) in play_only_obs.into_iter().take(remaining) {
+            obs.push(o);
+        }
+
         let model = KernelRidgeModel::fit(
             &cached.matrix,
             &obs,
@@ -172,7 +230,12 @@ impl AppState {
             KernelRidgeConfig::default(),
         )
         .ok()?;
-        Some(model.score_all(&cached.matrix))
+        let scores = model.score_all(&cached.matrix);
+        self.taste_cache
+            .write()
+            .expect("taste_cache lock poisoned")
+            .insert(user_key.to_string(), scores.clone());
+        Some(scores)
     }
 }
 
@@ -757,7 +820,10 @@ async fn set_dislike(
         .db
         .set_disliked(&user.user_key, req.track_id, req.disliked, now)
     {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            state.invalidate_user_taste_cache(&user.user_key);
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -1069,6 +1135,7 @@ async fn plugin_ingest(
         if !scrobble_pairs.is_empty() {
             let _ = state.db.insert_user_scrobbles(&ukey, &scrobble_pairs);
         }
+        state.invalidate_user_taste_cache(&ukey);
     }
 
     Json(serde_json::json!({
@@ -1358,6 +1425,7 @@ mod tests {
             embedder: None,
             http: reqwest::Client::new(),
             cache: Arc::new(RwLock::new(None)),
+            taste_cache: Arc::new(RwLock::new(HashMap::new())),
             progress_tx: tx,
             progress_rx: rx,
             sync_running: Arc::new(AtomicBool::new(false)),
@@ -1681,6 +1749,7 @@ mod tests {
             embedder: Some(Arc::new(embedder)),
             http: reqwest::Client::new(),
             cache: Arc::new(RwLock::new(None)),
+            taste_cache: Arc::new(RwLock::new(HashMap::new())),
             progress_tx: tx,
             progress_rx: rx,
             sync_running: Arc::new(AtomicBool::new(false)),
@@ -1707,5 +1776,107 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn taste_scores_10k_user_capped_and_cached_fast() {
+        let state = test_state();
+        let n_tracks = 10_000_usize;
+        let dim = 16_usize;
+        let mut flat = Vec::with_capacity(n_tracks * dim);
+        let mut records = Vec::with_capacity(n_tracks);
+        let mut track_id_to_row = HashMap::with_capacity(n_tracks);
+        let mut server_id_to_row = HashMap::with_capacity(n_tracks);
+
+        // Bulk-insert 10,000 signals in SQLite directly via upsert_track + upsert_user_signal
+        // Use a single in-memory CachedIndex and insert 10k user_signals rows in one fast loop.
+        state
+            .db
+            .set_user_libraries("poweruser", &["lib1".into()])
+            .unwrap();
+        for i in 0..n_tracks {
+            let tid = (i + 1) as i64;
+            for d in 0..dim {
+                let v = if d == (i % dim) { 1.0_f32 } else { 0.05_f32 };
+                flat.push(v);
+            }
+            records.push(TrackRecord {
+                id: tid,
+                server_item_id: format!("s-{tid}"),
+                library_id: "lib1".into(),
+                title: Some(format!("Track {tid}")),
+                artist: Some(format!("Artist {}", i % 50)),
+                album: None,
+                bpm: None,
+                qb_log_z: None,
+                qb_active: false,
+                map_x: None,
+                map_y: None,
+            });
+            track_id_to_row.insert(tid, i);
+            server_id_to_row.insert(format!("s-{tid}"), i);
+        }
+        let matrix = EmbeddingMatrix::from_flat(flat, n_tracks, dim).unwrap();
+        let cached = CachedIndex {
+            records,
+            matrix,
+            track_id_to_row,
+            server_id_to_row,
+            dis_stats: None,
+        };
+
+        // Insert 10,000 tracks & signals in one transaction via SQLite helper
+        {
+            let mut conn = state.db.test_conn_lock();
+            let tx = conn.transaction().unwrap();
+            for i in 0..n_tracks {
+                let tid = (i + 1) as i64;
+                tx.execute(
+                    "INSERT INTO tracks (id, server_type, server_item_id, library_id, embed_status, model_version)
+                     VALUES (?1, 'navidrome', ?2, 'lib1', 'ok', 'v1.3')",
+                    rusqlite::params![tid, format!("s-{tid}")],
+                )
+                .unwrap();
+                let starred = i64::from(i < 20); // 20 starred tracks (oldest) must ALWAYS be kept
+                let disliked = i64::from(i == 25);
+                tx.execute(
+                    "INSERT INTO user_signals (user_key, track_id, play_count, last_played_at, starred, user_rating, disliked, updated_at)
+                     VALUES ('poweruser', ?1, ?2, ?3, ?4, 0, ?5, 1700000000)",
+                    rusqlite::params![tid, (i % 10) as i64 + 1, 1700000000_i64 + i as i64, starred, disliked],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let allowed = vec![true; n_tracks];
+        let t0 = std::time::Instant::now();
+        let first = state
+            .compute_user_taste_scores("poweruser", &cached, &allowed)
+            .expect("first compute");
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first.len(), n_tracks);
+
+        let t1 = std::time::Instant::now();
+        let second = state
+            .compute_user_taste_scores("poweruser", &cached, &allowed)
+            .expect("cached compute");
+        let cached_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first, second);
+        assert!(
+            cached_ms < 50.0,
+            "cached taste score lookup took {cached_ms:.2} ms (limit 50 ms)"
+        );
+        // Release build requirement: < 2,000 ms for first compute on 10k-played user
+        if !cfg!(debug_assertions) {
+            assert!(
+                first_ms < 2_000.0,
+                "first taste score compute took {first_ms:.2} ms (limit 2000 ms)"
+            );
+        }
+
+        // Invalidation clears cache entry
+        state.invalidate_user_taste_cache("poweruser");
+        assert!(!state.taste_cache.read().unwrap().contains_key("poweruser"));
     }
 }
