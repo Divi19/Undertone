@@ -107,6 +107,16 @@ export const api = {
     }),
   logout: () => apiFetch<{ ok: boolean }>("/api/v1/auth/logout", { method: "POST" }),
   doctor: () => apiFetch<DoctorResponse>("/api/v1/doctor"),
+  triggerSync: () =>
+    apiFetch<{
+      ok: boolean;
+      summary: {
+        jellyfin_synced_tracks: number;
+        cached_tracks: number;
+        vibe_map_updated: boolean;
+        playlists_refreshed: number;
+      };
+    }>("/api/v1/sync", { method: "POST" }),
   searchText: (prompt: string, negative_prompt?: string, pool_size = 200) =>
     apiFetch<{
       positive_prompt: string;

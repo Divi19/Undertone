@@ -82,7 +82,7 @@ impl AppState {
         extract_session_user(headers, &self.config.session_secret).ok_or(StatusCode::UNAUTHORIZED)
     }
 
-    fn user_allowed_mask(&self, user_key: &str, cached: &CachedIndex) -> Vec<bool> {
+    pub(crate) fn user_allowed_mask(&self, user_key: &str, cached: &CachedIndex) -> Vec<bool> {
         let libs: HashSet<String> = self
             .db
             .get_user_libraries(user_key)
@@ -99,7 +99,7 @@ impl AppState {
             .collect()
     }
 
-    fn compute_user_taste_scores(
+    pub(crate) fn compute_user_taste_scores(
         &self,
         user_key: &str,
         cached: &CachedIndex,
@@ -322,33 +322,12 @@ async fn trigger_sync(State(state): State<AppState>, headers: HeaderMap) -> Resp
     if !authed {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(embedder) = &state.embedder else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": "embedder not initialized" })),
-        )
-            .into_response();
-    };
-    let resolver = crate::resolver::TrackResolver::from_config(&state.config);
-    match crate::indexer::run_incremental_index(
-        &state.db,
-        &resolver,
-        embedder.as_ref(),
-        DEFAULT_MODEL_VERSION,
-        500,
-        &state.progress_tx,
-    )
-    .await
-    {
-        Ok(prog) => {
-            let loaded = state.reload_index_cache(EMBED_DIM).unwrap_or(0);
-            Json(serde_json::json!({
-                "ok": true,
-                "progress": prog,
-                "cached_tracks": loaded,
-            }))
-            .into_response()
-        }
+    match crate::scheduler::run_full_sync(&state).await {
+        Ok(summary) => Json(serde_json::json!({
+            "ok": true,
+            "summary": summary,
+        }))
+        .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),

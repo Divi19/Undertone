@@ -5,7 +5,29 @@ import { api, type DoctorResponse, type IndexProgress } from "../lib/api";
 export function DoctorView() {
   const [doctor, setDoctor] = useState<DoctorResponse | null>(null);
   const [liveProgress, setLiveProgress] = useState<IndexProgress | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  async function runSync() {
+    setSyncing(true);
+    setSyncMessage(null);
+    setError(null);
+    try {
+      const res = await api.triggerSync();
+      const s = res.summary;
+      setSyncMessage(
+        `Sync complete: ${s.cached_tracks} cached tracks` +
+          (s.vibe_map_updated ? " · Vibe Map updated" : "") +
+          (s.playlists_refreshed > 0 ? ` · ${s.playlists_refreshed} playlists refreshed` : "")
+      );
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   async function refresh() {
     try {
@@ -59,14 +81,30 @@ export function DoctorView() {
             <span className="font-mono text-amber-400">{doctor.model_version}</span>
           </p>
         </div>
-        <button
-          onClick={() => void refresh()}
-          className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-500"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => void runSync()}
+            disabled={syncing}
+            className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+            {syncing ? "Syncing..." : "Sync Now"}
+          </button>
+          <button
+            onClick={() => void refresh()}
+            className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-500"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {syncMessage && (
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
+          {syncMessage}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard

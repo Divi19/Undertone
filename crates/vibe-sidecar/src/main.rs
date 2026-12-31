@@ -50,6 +50,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(embedded_tracks = n, "loaded embeddings into RAM cache");
     }
 
+    vibe_sidecar::scheduler::spawn_background_tasks(state.clone());
+
     let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
     tracing::info!(%addr, server_type = cfg.server_type.as_str(), "Undertone listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;

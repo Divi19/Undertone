@@ -7,6 +7,7 @@ pub mod db;
 pub mod indexer;
 pub mod jellyfin;
 pub mod resolver;
+pub mod scheduler;
 pub mod ui;
 
 use thiserror::Error;

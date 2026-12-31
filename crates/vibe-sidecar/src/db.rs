@@ -578,6 +578,43 @@ impl Database {
         Ok((records, matrix))
     }
 
+    pub fn list_all_users(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT user_key FROM user_libraries ORDER BY user_key ASC")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_vibe_map_coords(&self, coords: &[(i64, f32, f32)]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE tracks SET map_x = ?1, map_y = ?2 WHERE id = ?3")?;
+            for &(track_id, x, y) in coords {
+                stmt.execute(params![x as f64, y as f64, track_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_qb_dis_stats(&self, stats: &[(i64, f32, bool)]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE tracks SET qb_log_z = ?1, qb_active = ?2 WHERE id = ?3")?;
+            for &(track_id, log_z, active) in stats {
+                stmt.execute(params![log_z as f64, if active { 1 } else { 0 }, track_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn doctor_stats(&self) -> Result<DoctorDbStats> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let total: usize = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
