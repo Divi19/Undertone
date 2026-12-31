@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+target
+dist
+eval_harness
+python
+web/node_modules
+web/dist
+*.db
+*.db-wal
+*.db-shm
+*.onnx
+*.onnx.data
+*.npy
+*.npz
+.DS_Store

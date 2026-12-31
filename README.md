@@ -2,24 +2,71 @@
 
 Free, lightweight, CPU-only, Apache-2.0 music recommendation and steerable playlist engine powered by [`Divi19/vibe-embed`](https://huggingface.co/Divi19/vibe-embed).
 
-Undertone plugs into self-hosted **Navidrome** and **Jellyfin** music libraries (1-container Docker image `ghcr.io/divi19/undertone`) and ships a standalone **`vibe-embed`** Python SDK and CLI.
+Undertone plugs into self-hosted **Navidrome** and **Jellyfin** music libraries as a single Docker container (`ghcr.io/divi19/undertone`) with an authenticated embedded web UI (`:7878`), and ships a standalone **`vibe-embed`** Python SDK and CLI powered by the same compiled Rust math core.
 
-## Features (v1.0)
+## Features (`v1.0`)
 
-- **Multi-Mood Daily Mixes & Audio Rediscover:** Adaptive PinnerSage Ward clustering + medoids + implicit-feedback weighted Kernel Ridge + PSD Sliding-Window DPP diversity.
-- **Smooth Smart Radio:** Momentum trajectory on the unit sphere with optional Navidrome BPM-tag tie-breaking.
-- **Steerable Prompt + Taste Playlists:** Text-to-music search with QB-Norm DIS hubness protection, score-space fusion, and explicit `"no X"` negation penalties.
-- **Search by Audio Clip:** Drop a 10-30 s music snippet (or full track, automatically sliced to the middle 30 s) to find matching vibes in your library.
-- **Interactive 2D Vibe Map:** PCA-50 + FIt-SNE projection rendered in WebGL.
-- **Per-User Multi-Library Isolation & LAN Auth:** Authenticated UI using your existing Navidrome or Jellyfin login.
+- **Adaptive Multi-Mood Daily Mixes & Audio Rediscover:** PinnerSage Ward clustering + medoids + MIND's adaptive `K` rule + implicit-feedback weighted Kernel Ridge (with sampled weak negatives) + PSD Sliding-Window DPP diversity.
+- **Smooth Smart Radio:** Damped momentum trajectory on the unit sphere with optional Navidrome octave-folded BPM-tag tie-breaking.
+- **Steerable Prompt + Taste Playlists:** Text-to-music retrieval with QB-Norm `DIS` hubness protection (gated on measured skewness), z-score fusion, and explicit `"no X"` negation penalties.
+- **Search by Audio Clip:** Drop a 10-30 s music clip (or full track, automatically sliced to the middle 30 s) through hardened `ffmpeg` decoding to find matching vibes in your library, with an optional toggle to hide near-identical matches (`cosine > 0.98`).
+- **Interactive 2D Vibe Map:** Nightly PCA-50 + pure-Rust FIt-SNE (`bhtsne`) rendered in WebGL (`regl-scatterplot`).
+- **Multi-User & Multi-Library Isolation:** Authenticated LAN UI (`HttpOnly`, `SameSite=Lax` signed session cookie) using your existing Navidrome or Jellyfin login, strictly scoped to each user's accessible libraries.
+
+## Quickstart (Docker Compose)
+
+1. Copy `docker-compose.yml`, point `/path/to/your/music:/music:ro` to your read-only music directory, and set `SERVER_TYPE`, `SERVER_URL`, `SERVER_API_KEY`, and `MUSIC_PATH_MAP`.
+2. For **Navidrome**, also configure a non-admin read-only service account (`NAVIDROME_USER` / `NAVIDROME_PASSWORD`) for previews/cover art and install `undertone.ndp` in Navidrome's `plugins/` folder (enabling *Allow all users* and *Allow all libraries* or your chosen libraries).
+3. Start Undertone:
+
+```bash
+docker compose up -d
+```
+
+Open `http://<your-host>:7878` and sign in with your Navidrome or Jellyfin account.
+
+## Python SDK & CLI (`vibe-embed`)
+
+```bash
+pip install vibe-embed
+
+# Index a local folder of music on CPU
+vibe index /path/to/music -o library.npz
+
+# Search by natural language or audio clip
+vibe search "rainy night synthwave, no vocals" -i library.npz
+vibe search --clip snippet.mp3 --hide-identical -i library.npz
+
+# Generate Daily Mixes, Rediscover, or Smart Radio
+vibe recommend --mode radio --seeds 0 -i library.npz
+```
+
+## Frozen `v1.0` Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `SERVER_TYPE` | `navidrome` | `navidrome` or `jellyfin` |
+| `SERVER_URL` | `http://localhost:4533` | Base URL of your Navidrome or Jellyfin server |
+| `SERVER_API_KEY` | *(empty)* | Jellyfin Admin API key, or shared secret matching the Navidrome `.ndp` plugin |
+| `NAVIDROME_USER` | *(unset)* | Non-admin Navidrome service account (stream/download/cover art only) |
+| `NAVIDROME_PASSWORD` | *(unset)* | Password for `NAVIDROME_USER` |
+| `MUSIC_PATH_MAP` | *(empty)* | Semicolon-separated `server_prefix:local_prefix` pairs (e.g. `/data/music:/music`) |
+| `SESSION_SECRET` | *(auto)* | Optional 32-byte hex secret; auto-generated to `/data/session.key` (`0600`) when unset |
+| `SYNC_ON_START` | `true` | Run an initial sync on startup |
+| `SCHEDULE_CRON` | `0 4 * * *` | Daily background sync & playlist refresh schedule |
+| `INDEX_THREADS` | `2` | Max ONNX CPU threads for background indexing |
+| `PORT` | `7878` | HTTP port for embedded web UI and `/api/v1/*` |
 
 ## Repository Layout
 
-- `crates/vibe-core/` - Pure-Rust math and recommendation engine (`faer`, `bhtsne`, no ONNX Runtime dependency).
+- `crates/vibe-core/` - Pure-Rust math and recommendation engine (`faer`, `bhtsne`, zero ORT dependency).
 - `crates/vibe-py/` - `PyO3` + `maturin` (`abi3`) Python bindings exposing `vibe-core`.
-- `python/` - `pip install vibe-embed` Python SDK and CLI (uses `vibe-py` + standard `onnxruntime`).
-- `eval_harness/` - Offline benchmarking suite (FMA, MTG-Jamendo, IncompeBench, Music4All-Onion v2).
-- `crates/vibe-embed-ort/`, `crates/vibe-sidecar/`, `crates/navidrome-ndp/`, `web/` - Rust sidecar, Navidrome WASM plugin, and embedded React 19 UI (Phases 2-5).
+- `crates/vibe-embed-ort/` - Rust ONNX Runtime (`ort 2.0`) embedder, `tokenizers 1.0`, hardened `ffmpeg` decoder, and first-boot precision auto-benchmark.
+- `crates/vibe-sidecar/` - Axum HTTP server, LAN auth, SQLite WAL + numbered migrations, Jellyfin adapter, 3-tier resolver, incremental indexer, and `rust-embed` UI.
+- `crates/navidrome-ndp/` - Navidrome `wasm32-wasip1` `.ndp` multi-user bridge & `SonicSimilarity` plugin.
+- `web/` - React 19 + Vite + TypeScript + Tailwind v4 + `regl-scatterplot` SPA.
+- `python/` - `pip install vibe-embed` SDK and CLI.
+- `eval_harness/` - Offline benchmark suite (FMA, overlap-filtered MTG-Jamendo, IncompeBench, Music4All-Onion v2).
 
 ## License
 
