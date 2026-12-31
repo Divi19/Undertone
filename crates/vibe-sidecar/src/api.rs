@@ -47,6 +47,9 @@ pub struct CachedIndex {
 }
 
 pub const MAX_TASTE_OBSERVATIONS: usize = 2_000;
+pub const SIDECAR_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const API_VERSION: u32 = 1;
+pub const MIN_PLUGIN_API: u32 = 1;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -60,6 +63,7 @@ pub struct AppState {
     pub progress_rx: watch::Receiver<IndexProgress>,
     pub sync_running: Arc<AtomicBool>,
     pub last_map_count: Arc<AtomicUsize>,
+    pub last_plugin_version: Arc<RwLock<Option<String>>>,
 }
 
 impl AppState {
@@ -101,6 +105,55 @@ impl AppState {
             .write()
             .expect("taste_cache lock poisoned")
             .remove(user_key);
+    }
+
+    pub fn record_plugin_version(&self, headers: &HeaderMap) {
+        if let Some(ver) = headers
+            .get("x-undertone-plugin-version")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self
+                .last_plugin_version
+                .write()
+                .expect("last_plugin_version lock poisoned") = Some(ver.to_string());
+        }
+    }
+
+    fn check_plugin_api_version(&self, headers: &HeaderMap) -> std::result::Result<(), Response> {
+        self.record_plugin_version(headers);
+        let api_too_old = headers
+            .get("x-undertone-plugin-api")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|v| v < MIN_PLUGIN_API);
+        let version_too_old = headers.get("x-undertone-plugin-api").is_none()
+            && headers
+                .get("x-undertone-plugin-version")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().split('.').next())
+                .and_then(|major| major.parse::<u32>().ok())
+                .is_some_and(|major| major < MIN_PLUGIN_API);
+        if api_too_old || version_too_old {
+            let reported = headers
+                .get("x-undertone-plugin-version")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("unknown");
+            return Err((
+                StatusCode::UPGRADE_REQUIRED,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "Undertone Navidrome plugin ({reported}) is too old for sidecar {SIDECAR_VERSION} (requires plugin API >= {MIN_PLUGIN_API}). Please upgrade undertone.ndp."
+                    ),
+                    "version": SIDECAR_VERSION,
+                    "api_version": API_VERSION,
+                    "min_plugin_api": MIN_PLUGIN_API,
+                })),
+            )
+                .into_response());
+        }
+        Ok(())
     }
 
     fn require_user(&self, headers: &HeaderMap) -> std::result::Result<SessionUser, StatusCode> {
@@ -279,7 +332,12 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "version": "1.0.0" }))
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": SIDECAR_VERSION,
+        "api_version": API_VERSION,
+        "min_plugin_api": MIN_PLUGIN_API,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -349,6 +407,10 @@ struct DoctorResponse {
     local_path_match_rate_pct: f32,
     user_libraries: Vec<String>,
     model_version: String,
+    sidecar_version: String,
+    api_version: u32,
+    min_plugin_api: u32,
+    plugin_version: Option<String>,
 }
 
 async fn doctor(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -364,6 +426,11 @@ async fn doctor(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .db
         .get_user_libraries(&user.user_key)
         .unwrap_or_default();
+    let plugin_version = state
+        .last_plugin_version
+        .read()
+        .expect("last_plugin_version lock poisoned")
+        .clone();
     Json(DoctorResponse {
         server_type: state.config.server_type.as_str().to_string(),
         server_url: state.config.server_url.clone(),
@@ -371,7 +438,11 @@ async fn doctor(State(state): State<AppState>, headers: HeaderMap) -> Response {
         local_path_match_rate_pct: prog.path_stats.local_match_rate_pct(),
         index_progress: prog,
         user_libraries,
-        model_version: DEFAULT_MODEL_VERSION.to_string(),
+        model_version: state.active_model_version(),
+        sidecar_version: SIDECAR_VERSION.to_string(),
+        api_version: API_VERSION,
+        min_plugin_api: MIN_PLUGIN_API,
+        plugin_version,
     })
     .into_response()
 }
@@ -1067,6 +1138,9 @@ async fn plugin_ingest(
     if !verify_plugin_secret(&headers, &state.config.server_api_key) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if let Err(resp) = state.check_plugin_api_version(&headers) {
+        return resp;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1160,6 +1234,9 @@ async fn plugin_generate_playlists(
     if !verify_plugin_secret(&headers, &state.config.server_api_key) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if let Err(resp) = state.check_plugin_api_version(&headers) {
+        return resp;
+    }
     let ukey = canonical_user_key(&req.user_key);
 
     // First-night guard: if indexing is actively running and >10% of this user's
@@ -1204,6 +1281,7 @@ fn authorize_shim_request(
         return Ok(Some(session_user.user_key));
     }
     if verify_plugin_secret(headers, &state.config.server_api_key) {
+        state.record_plugin_version(headers);
         let ukey = explicit_user_key
             .map(canonical_user_key)
             .filter(|s| !s.is_empty());
@@ -1448,6 +1526,7 @@ mod tests {
             progress_rx: rx,
             sync_running: Arc::new(AtomicBool::new(false)),
             last_map_count: Arc::new(AtomicUsize::new(0)),
+            last_plugin_version: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -1772,6 +1851,7 @@ mod tests {
             progress_rx: rx,
             sync_running: Arc::new(AtomicBool::new(false)),
             last_map_count: Arc::new(AtomicUsize::new(0)),
+            last_plugin_version: Arc::new(RwLock::new(None)),
         };
 
         // 1. Even BEFORE marking stale tracks pending, load_embedding_matrix refuses v1.3 rows on v2
@@ -2011,5 +2091,87 @@ mod tests {
         let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
         assert_eq!(v2["status"], "ready");
         assert!(!v2["playlists"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn health_and_plugin_version_handshake_rejects_old_plugin_with_426() {
+        let state = test_state();
+        let app = build_router(state.clone());
+
+        // 1. /api/v1/health exposes version, api_version, min_plugin_api
+        let h_resp = app
+            .clone()
+            .oneshot(Request::get("/api/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(h_resp.status(), StatusCode::OK);
+        let h_bytes = axum::body::to_bytes(h_resp.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let h_json: serde_json::Value = serde_json::from_slice(&h_bytes).unwrap();
+        assert_eq!(h_json["version"], SIDECAR_VERSION);
+        assert_eq!(h_json["api_version"], API_VERSION);
+        assert_eq!(h_json["min_plugin_api"], MIN_PLUGIN_API);
+
+        // 2. Plugin reporting API version 0 gets HTTP 426 Upgrade Required with clear message
+        let empty_ingest = serde_json::json!({ "tracks": [], "users": [] }).to_string();
+        let old_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/plugin/ingest")
+                    .header("x-plugin-secret", "plugin-secret-123")
+                    .header("x-undertone-plugin-version", "0.9.0")
+                    .header("x-undertone-plugin-api", "0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(empty_ingest.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_resp.status(), StatusCode::UPGRADE_REQUIRED);
+        let old_bytes = axum::body::to_bytes(old_resp.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let old_json: serde_json::Value = serde_json::from_slice(&old_bytes).unwrap();
+        assert!(
+            old_json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("too old")
+        );
+
+        // 3. Current plugin version succeeds and is reported on /api/v1/doctor
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/plugin/ingest")
+                    .header("x-plugin-secret", "plugin-secret-123")
+                    .header("x-undertone-plugin-version", "1.0.0")
+                    .header("x-undertone-plugin-api", "1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(empty_ingest))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let token = sign_session("alice", "Alice", &state.config.session_secret).unwrap();
+        let doc_resp = app
+            .oneshot(
+                Request::get("/api/v1/doctor")
+                    .header(header::COOKIE, format!("undertone_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(doc_resp.status(), StatusCode::OK);
+        let doc_bytes = axum::body::to_bytes(doc_resp.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let doc_json: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
+        assert_eq!(doc_json["sidecar_version"], SIDECAR_VERSION);
+        assert_eq!(doc_json["plugin_version"], "1.0.0");
     }
 }

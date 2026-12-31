@@ -77,7 +77,17 @@ export function DoctorView() {
           <h2 className="text-lg font-semibold text-zinc-100">Library Status & Doctor</h2>
           <p className="text-xs text-zinc-400">
             Connected to <span className="text-zinc-200">{doctor.server_type}</span> ({doctor.server_url}) · Model{" "}
-            <span className="font-mono text-amber-400">{doctor.model_version}</span>
+            <span className="font-mono text-amber-400">{doctor.model_version}</span> · Sidecar{" "}
+            <span className="font-mono text-zinc-200">v{doctor.sidecar_version}</span> (API v{doctor.api_version})
+            {doctor.server_type === "navidrome" && (
+              <>
+                {" "}
+                · Plugin{" "}
+                <span className="font-mono text-zinc-200">
+                  {doctor.plugin_version ? `v${doctor.plugin_version}` : "not yet seen"}
+                </span>
+              </>
+            )}
           </p>
         </div>
         <div className="flex items-center gap-2">

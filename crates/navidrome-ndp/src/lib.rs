@@ -31,6 +31,8 @@ mod wasm_exports {
     use std::collections::{HashMap, HashSet};
 
     const SYNC_QUEUE: &str = "undertone-sync";
+    const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+    const PLUGIN_API_VERSION: &str = "1";
     const SEARCH3_PAGE_SIZE: usize = 500;
     const SCROBBLE_PAGE_SIZE: i32 = 1000;
     const MAX_SCROBBLES_PER_USER: i32 = 5000;
@@ -71,10 +73,37 @@ mod wasm_exports {
     fn secret_headers(secret: &str) -> HashMap<String, String> {
         let mut h = HashMap::new();
         h.insert("Content-Type".to_string(), "application/json".to_string());
+        h.insert(
+            "X-Undertone-Plugin-Version".to_string(),
+            PLUGIN_VERSION.to_string(),
+        );
+        h.insert(
+            "X-Undertone-Plugin-Api".to_string(),
+            PLUGIN_API_VERSION.to_string(),
+        );
         if !secret.is_empty() {
             h.insert("X-Plugin-Secret".to_string(), secret.to_string());
         }
         h
+    }
+
+    fn check_upgrade_required(resp: &host::HostHttpResponse) -> FnResult<()> {
+        if resp.status_code == 426 {
+            let msg = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).trim().to_string());
+            let detail = if msg.is_empty() {
+                "Undertone sidecar rejected this plugin (HTTP 426 Upgrade Required). Please update undertone.ndp.".to_string()
+            } else {
+                msg
+            };
+            return Err(extism_pdk::WithReturnCode::new(
+                extism_pdk::Error::msg(detail),
+                426,
+            ));
+        }
+        Ok(())
     }
 
     fn enqueue_task(task: &SyncTask) {
@@ -194,13 +223,14 @@ mod wasm_exports {
                         }],
                     };
                     let body = serde_json::to_vec(&payload)?;
-                    let _ = host::http_request(
+                    let resp = host::http_request(
                         "POST",
                         &format!("{}/api/v1/plugin/ingest", cfg.sidecar_url),
                         secret_headers(&cfg.plugin_secret),
                         body,
                         15_000,
                     )?;
+                    check_upgrade_required(&resp)?;
                 }
 
                 if !is_final_song_page {
@@ -248,13 +278,14 @@ mod wasm_exports {
                         }],
                     };
                     let body = serde_json::to_vec(&payload)?;
-                    let _ = host::http_request(
+                    let resp = host::http_request(
                         "POST",
                         &format!("{}/api/v1/plugin/ingest", cfg.sidecar_url),
                         secret_headers(&cfg.plugin_secret),
                         body,
                         15_000,
                     )?;
+                    check_upgrade_required(&resp)?;
                 }
 
                 let next_offset = offset + n;
@@ -299,6 +330,7 @@ mod wasm_exports {
                     serde_json::to_vec(&pl_req)?,
                     15_000,
                 )?;
+                check_upgrade_required(&resp)?;
                 if !(200..300).contains(&resp.status_code) {
                     return Ok(Json("sidecar playlists unavailable".to_string()));
                 }
