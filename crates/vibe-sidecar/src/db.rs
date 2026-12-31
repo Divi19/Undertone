@@ -82,6 +82,12 @@ pub struct UserSignalRow {
     pub disliked: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ErrorTypeCount {
+    pub error_type: String,
+    pub count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedPlaylistRecord {
     pub id: i64,
@@ -751,6 +757,41 @@ impl Database {
         Ok(target)
     }
 
+    pub fn count_indexed_since(&self, since_epoch_secs: i64) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cnt: usize = conn.query_row(
+            "SELECT COUNT(*) FROM tracks WHERE embed_status = 'ok' AND indexed_at >= ?1",
+            params![since_epoch_secs],
+            |r| r.get(0),
+        )?;
+        Ok(cnt)
+    }
+
+    pub fn grouped_embed_errors(&self) -> Result<Vec<ErrorTypeCount>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(embed_error, 'unknown') FROM tracks WHERE embed_status = 'error'",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for raw in rows {
+            let bucket = classify_embed_error(&raw);
+            *counts.entry(bucket).or_insert(0) += 1;
+        }
+        let mut out: Vec<ErrorTypeCount> = counts
+            .into_iter()
+            .map(|(error_type, count)| ErrorTypeCount { error_type, count })
+            .collect();
+        out.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.error_type.cmp(&b.error_type))
+        });
+        Ok(out)
+    }
+
     pub fn doctor_stats(&self) -> Result<DoctorDbStats> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let total: usize = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
@@ -802,6 +843,28 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
         .to_latest(conn)
         .map_err(|e| SidecarError::Database(format!("migration failed: {e}")))?;
     Ok(())
+}
+
+fn classify_embed_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("no local file match") {
+        "missing_file_or_creds".to_string()
+    } else if lower.contains("remote stream") {
+        "remote_stream_error".to_string()
+    } else if lower.contains("ffmpeg") || lower.contains("decode") {
+        "audio_decode_error".to_string()
+    } else if lower.contains("onnx") || lower.contains("ort") || lower.contains("session") {
+        "onnx_inference_error".to_string()
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        "timeout".to_string()
+    } else {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "unknown".to_string()
+        } else {
+            trimmed.chars().take(64).collect()
+        }
+    }
 }
 
 #[cfg(test)]
