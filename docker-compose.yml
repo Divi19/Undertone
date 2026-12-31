@@ -1,0 +1,22 @@
+services:
+  undertone:
+    image: ghcr.io/divi19/undertone:1.0
+    container_name: undertone
+    user: "1000:1000"
+    ports:
+      - "7878:7878"
+    environment:
+      - SERVER_TYPE=navidrome            # navidrome | jellyfin
+      - SERVER_URL=http://navidrome:4533
+      - SERVER_API_KEY=                  # Jellyfin Admin API key, or shared secret matching Navidrome plugin
+      - NAVIDROME_USER=                  # Non-admin service account (stream/download/cover art only)
+      - NAVIDROME_PASSWORD=              # Required only when SERVER_TYPE=navidrome
+      - MUSIC_PATH_MAP=/data/music:/music # Semicolon-separated server_prefix:local_prefix pairs
+      # SESSION_SECRET is optional: auto-generated to /data/session.key on first boot (never use a placeholder)
+      - SYNC_ON_START=true
+      - SCHEDULE_CRON=0 4 * * *
+      - INDEX_THREADS=2
+    volumes:
+      - /path/to/your/music:/music:ro
+      - ./vibe-data:/data
+    restart: unless-stopped
