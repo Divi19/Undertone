@@ -1,8 +1,11 @@
-//! Undertone self-hosted music recommender sidecar core.
+//! Undertone self-hosted music recommender sidecar.
 
+pub mod api;
+pub mod auth;
 pub mod config;
 pub mod db;
 pub mod indexer;
+pub mod jellyfin;
 pub mod resolver;
 
 use thiserror::Error;

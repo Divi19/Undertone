@@ -14,6 +14,11 @@ path = "src/main.rs"
 [dependencies]
 vibe-core = { path = "../vibe-core" }
 vibe-embed-ort = { path = "../vibe-embed-ort" }
+axum = { version = "0.8", features = ["multipart"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
 rusqlite = { version = "0.35", features = ["bundled"] }
 rusqlite_migration = "2.1"
 half = "2.5"
@@ -30,3 +35,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

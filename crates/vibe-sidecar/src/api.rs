@@ -1,0 +1,1359 @@
+//! Frozen `v1.0` Axum HTTP API (`:7878`), LAN auth middleware, Navidrome `.ndp` plugin
+//! bridge endpoints, library-gated media proxy, SSE progress stream, and AudioMuse 3-GET shim.
+
+use crate::auth::{
+    SessionUser, build_clear_cookie_header, build_set_cookie_header, extract_session_user,
+    sign_session, verify_media_server_credentials, verify_plugin_secret,
+};
+use crate::config::{ServerType, SidecarConfig};
+use crate::db::{
+    Database, DoctorDbStats, ManagedPlaylistRecord, TrackRecord, TrackUpsert, UserSignalUpsert,
+};
+use crate::indexer::IndexProgress;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::WatchStream;
+use vibe_core::clustering::{PositiveItem, ward_cluster_medoids};
+use vibe_core::diversity::{DiversityConstraints, dpp_rerank};
+use vibe_core::fusion::{filter_clip_candidates, parse_negation_prompt};
+use vibe_core::hubness::{DisGalleryStats, apply_dis_text_scores};
+use vibe_core::kernel_ridge::{KernelRidgeConfig, KernelRidgeModel, ObservedInteraction};
+use vibe_core::matrix::{EmbeddingMatrix, dot, top_k_from_scores};
+use vibe_core::radio::{SmartRadioConfig, smart_radio_sequence};
+use vibe_embed_ort::audio::MAX_UPLOAD_BYTES;
+use vibe_embed_ort::embedder::{EMBED_DIM, RustVibeEmbedder};
+use vibe_embed_ort::models::DEFAULT_MODEL_VERSION;
+
+#[derive(Clone)]
+pub struct CachedIndex {
+    pub records: Vec<TrackRecord>,
+    pub matrix: EmbeddingMatrix,
+    pub track_id_to_row: HashMap<i64, usize>,
+    pub server_id_to_row: HashMap<String, usize>,
+    pub dis_stats: Option<DisGalleryStats>,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<SidecarConfig>,
+    pub db: Database,
+    pub embedder: Option<Arc<RustVibeEmbedder>>,
+    pub http: reqwest::Client,
+    pub cache: Arc<RwLock<Option<Arc<CachedIndex>>>>,
+    pub progress_rx: watch::Receiver<IndexProgress>,
+}
+
+impl AppState {
+    /// Reloads all `embed_status = 'ok'` vectors from SQLite into the lock-free `Arc<CachedIndex>`.
+    pub fn reload_index_cache(&self, dim: usize) -> crate::Result<usize> {
+        let (records, matrix) = self.db.load_embedding_matrix(dim)?;
+        let mut track_id_to_row = HashMap::with_capacity(records.len());
+        let mut server_id_to_row = HashMap::with_capacity(records.len());
+        for (row, rec) in records.iter().enumerate() {
+            track_id_to_row.insert(rec.id, row);
+            server_id_to_row.insert(rec.server_item_id.clone(), row);
+        }
+        let count = records.len();
+        let cached = Arc::new(CachedIndex {
+            records,
+            matrix,
+            track_id_to_row,
+            server_id_to_row,
+            dis_stats: None,
+        });
+        *self.cache.write().expect("cache lock poisoned") = Some(cached);
+        Ok(count)
+    }
+
+    fn require_user(&self, headers: &HeaderMap) -> std::result::Result<SessionUser, StatusCode> {
+        extract_session_user(headers, &self.config.session_secret).ok_or(StatusCode::UNAUTHORIZED)
+    }
+
+    fn user_allowed_mask(&self, user_key: &str, cached: &CachedIndex) -> Vec<bool> {
+        let libs: HashSet<String> = self
+            .db
+            .get_user_libraries(user_key)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if libs.is_empty() {
+            return vec![false; cached.records.len()];
+        }
+        cached
+            .records
+            .iter()
+            .map(|r| libs.contains(&r.library_id))
+            .collect()
+    }
+
+    fn compute_user_taste_scores(
+        &self,
+        user_key: &str,
+        cached: &CachedIndex,
+        allowed_mask: &[bool],
+    ) -> Option<Vec<f32>> {
+        let signals = self.db.get_user_signals(user_key).ok()?;
+        let mut obs = Vec::new();
+        for s in signals {
+            let Some(&row) = cached.track_id_to_row.get(&s.track_id) else {
+                continue;
+            };
+            if !allowed_mask[row] {
+                continue;
+            }
+            if s.disliked {
+                obs.push(ObservedInteraction {
+                    track_idx: row,
+                    reward: -2.0,
+                    confidence: 3.0,
+                });
+                continue;
+            }
+            let mut reward = 0.0_f32;
+            let mut conf = 0.5_f32;
+            if s.starred {
+                reward += 3.0;
+                conf += 2.0;
+            }
+            if s.user_rating >= 4 {
+                reward += 2.5;
+                conf += 1.5;
+            } else if s.user_rating == 1 || s.user_rating == 2 {
+                reward -= 2.5;
+                conf += 2.0;
+            }
+            if s.play_count > 0 {
+                reward += (1.0 + s.play_count as f32).ln();
+                conf += 1.0;
+            }
+            if s.skip_count > 0 {
+                reward -= 0.7 * (1.0 + s.skip_count as f32).ln();
+                conf += 0.8;
+            }
+            if reward.abs() > 1e-4 {
+                obs.push(ObservedInteraction {
+                    track_idx: row,
+                    reward,
+                    confidence: conf,
+                });
+            }
+        }
+        if obs.is_empty() {
+            return None;
+        }
+        let model = KernelRidgeModel::fit(
+            &cached.matrix,
+            &obs,
+            Some(allowed_mask),
+            KernelRidgeConfig::default(),
+        )
+        .ok()?;
+        Some(model.score_all(&cached.matrix))
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // Liveness & Auth
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/logout", post(auth_logout))
+        .route("/api/v1/auth/me", get(auth_me))
+        // Doctor & Live Index SSE
+        .route("/api/v1/doctor", get(doctor))
+        .route("/api/v1/events/index", get(index_progress_sse))
+        // Search, Clip Search, Clusters, Radio, Vibe Map
+        .route("/api/v1/search", post(search_text))
+        .route(
+            "/api/v1/search-clip",
+            post(search_clip).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 1024 * 1024)),
+        )
+        .route("/api/v1/clusters", get(get_clusters))
+        .route("/api/v1/radio", get(get_radio))
+        .route("/api/v1/vibe-map", get(get_vibe_map))
+        // Feedback & Managed Playlists
+        .route("/api/v1/feedback/dislike", post(set_dislike))
+        .route("/api/v1/feedback/disliked", get(list_disliked))
+        .route("/api/v1/playlists", get(list_playlists).post(save_playlist))
+        // Library-gated Media Proxy
+        .route("/api/v1/proxy/stream/{track_id}", get(proxy_stream))
+        .route("/api/v1/proxy/cover/{track_id}", get(proxy_cover))
+        // Navidrome .ndp Plugin Multi-User Bridge
+        .route("/api/v1/plugin/ingest", post(plugin_ingest))
+        .route("/api/v1/plugin/playlists", post(plugin_generate_playlists))
+        // AudioMuse-AI 3-GET Drop-In Compatibility Shim
+        .route("/api/similar_tracks", get(audiomuse_similar_tracks))
+        .route("/api/find_path", get(audiomuse_find_path))
+        .route("/api/similar_artists", get(audiomuse_similar_artists))
+        .with_state(state)
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok", "version": "1.0.0" }))
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn auth_login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> Response {
+    let auth_res = verify_media_server_credentials(
+        &state.config,
+        &state.http,
+        req.username.trim(),
+        &req.password,
+    )
+    .await;
+    match auth_res {
+        Ok((user_key, display_name)) => {
+            match sign_session(&user_key, &display_name, &state.config.session_secret) {
+                Ok(token) => {
+                    let mut resp = Json(serde_json::json!({
+                        "user_key": user_key,
+                        "display_name": display_name,
+                    }))
+                    .into_response();
+                    if let Ok(hv) = HeaderValue::from_str(&build_set_cookie_header(&token)) {
+                        resp.headers_mut().insert(header::SET_COOKIE, hv);
+                    }
+                    resp
+                }
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        Err(e) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn auth_logout() -> Response {
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&build_clear_cookie_header()) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match state.require_user(&headers) {
+        Ok(user) => Json(serde_json::json!({
+            "user_key": user.user_key,
+            "display_name": user.display_name,
+        }))
+        .into_response(),
+        Err(code) => code.into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct DoctorResponse {
+    server_type: String,
+    server_url: String,
+    db: DoctorDbStats,
+    index_progress: IndexProgress,
+    local_path_match_rate_pct: f32,
+    user_libraries: Vec<String>,
+    model_version: String,
+}
+
+async fn doctor(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let Ok(db_stats) = state.db.doctor_stats() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let prog = state.progress_rx.borrow().clone();
+    let user_libraries = state
+        .db
+        .get_user_libraries(&user.user_key)
+        .unwrap_or_default();
+    Json(DoctorResponse {
+        server_type: state.config.server_type.as_str().to_string(),
+        server_url: state.config.server_url.clone(),
+        db: db_stats,
+        local_path_match_rate_pct: prog.path_stats.local_match_rate_pct(),
+        index_progress: prog,
+        user_libraries,
+        model_version: DEFAULT_MODEL_VERSION.to_string(),
+    })
+    .into_response()
+}
+
+async fn index_progress_sse(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = state.require_user(&headers) {
+        return code.into_response();
+    }
+    let rx = state.progress_rx.clone();
+    let stream = WatchStream::new(rx).map(|prog| {
+        let data = serde_json::to_string(&prog).unwrap_or_else(|_| "{}".to_string());
+        Ok::<Event, Infallible>(Event::default().event("progress").data(data))
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct TextSearchRequest {
+    prompt: String,
+    negative_prompt: Option<String>,
+    #[serde(default = "default_pool")]
+    pool_size: usize,
+}
+
+fn default_pool() -> usize {
+    200
+}
+
+#[derive(Serialize)]
+struct SearchCandidate {
+    track_id: i64,
+    server_item_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    bpm: Option<f32>,
+    prompt_score: f32,
+    taste_score: f32,
+    neg_score: f32,
+}
+
+async fn search_text(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TextSearchRequest>,
+) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let Some(embedder) = &state.embedder else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "embedder not initialized" })),
+        )
+            .into_response();
+    };
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!({ "candidates": [] })).into_response();
+    };
+
+    let (pos_parsed, mut neg_terms) = parse_negation_prompt(&req.prompt);
+    if let Some(extra_neg) = &req.negative_prompt {
+        let trimmed = extra_neg.trim();
+        if !trimmed.is_empty() {
+            neg_terms.push(trimmed.to_string());
+        }
+    }
+    let pos_query = if pos_parsed.is_empty() {
+        req.prompt.clone()
+    } else {
+        pos_parsed
+    };
+
+    let Ok(prompt_vec) = embedder.embed_text(&pos_query).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(raw_prompt) = cached.matrix.cosine_scores(&prompt_vec) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    // Apply QB-Norm DIS strictly to text queries when hubness skewness is positive.
+    let prompt_scores = if let Some(ref dis) = cached.dis_stats {
+        apply_dis_text_scores(&raw_prompt, dis, 0.5).unwrap_or(raw_prompt)
+    } else {
+        raw_prompt
+    };
+
+    let neg_scores = if !neg_terms.is_empty() {
+        let neg_q = neg_terms.join(", ");
+        match embedder.embed_text(&neg_q).await {
+            Ok(nv) => cached.matrix.cosine_scores(&nv).ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let allowed = state.user_allowed_mask(&user.user_key, &cached);
+    let taste = state.compute_user_taste_scores(&user.user_key, &cached, &allowed);
+    let top = top_k_from_scores(&prompt_scores, req.pool_size.clamp(1, 500), Some(&allowed));
+
+    let candidates: Vec<SearchCandidate> = top
+        .into_iter()
+        .map(|(row, p_score)| {
+            let rec = &cached.records[row];
+            SearchCandidate {
+                track_id: rec.id,
+                server_item_id: rec.server_item_id.clone(),
+                title: rec.title.clone(),
+                artist: rec.artist.clone(),
+                album: rec.album.clone(),
+                bpm: rec.bpm,
+                prompt_score: p_score,
+                taste_score: taste.as_ref().map_or(0.0, |t| t[row]),
+                neg_score: neg_scores.as_ref().map_or(0.0, |n| n[row]),
+            }
+        })
+        .collect();
+
+    Json(serde_json::json!({
+        "positive_prompt": pos_query,
+        "negative_terms": neg_terms,
+        "candidates": candidates,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ClipQueryParams {
+    #[serde(default)]
+    hide_near_identical: bool,
+    #[serde(default = "default_pool")]
+    pool_size: usize,
+}
+
+async fn search_clip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<ClipQueryParams>,
+    mut multipart: Multipart,
+) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let Some(embedder) = &state.embedder else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "embedder not initialized" })),
+        )
+            .into_response();
+    };
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!({ "candidates": [] })).into_response();
+    };
+
+    let mut clip_bytes: Option<Vec<u8>> = None;
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if let Ok(data) = field.bytes().await {
+            if data.len() > MAX_UPLOAD_BYTES {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({ "error": "clip exceeds 25 MB limit" })),
+                )
+                    .into_response();
+            }
+            clip_bytes = Some(data.to_vec());
+            break;
+        }
+    }
+    let Some(raw) = clip_bytes else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing audio file field" })),
+        )
+            .into_response();
+    };
+
+    let clip_vec = match embedder.embed_audio_clip_bytes(raw).await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    // Audio-to-audio clip search uses raw cosine (never text QB-Norm DIS).
+    let Ok(raw_scores) = cached.matrix.cosine_scores(&clip_vec) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let allowed = state.user_allowed_mask(&user.user_key, &cached);
+    let taste = state.compute_user_taste_scores(&user.user_key, &cached, &allowed);
+
+    let top = top_k_from_scores(&raw_scores, params.pool_size.clamp(1, 500), Some(&allowed));
+    let filtered = filter_clip_candidates(&top, params.hide_near_identical, 0.98);
+
+    let candidates: Vec<SearchCandidate> = filtered
+        .into_iter()
+        .map(|(row, c_score)| {
+            let rec = &cached.records[row];
+            SearchCandidate {
+                track_id: rec.id,
+                server_item_id: rec.server_item_id.clone(),
+                title: rec.title.clone(),
+                artist: rec.artist.clone(),
+                album: rec.album.clone(),
+                bpm: rec.bpm,
+                prompt_score: c_score,
+                taste_score: taste.as_ref().map_or(0.0, |t| t[row]),
+                neg_score: 0.0,
+            }
+        })
+        .collect();
+
+    Json(serde_json::json!({ "candidates": candidates })).into_response()
+}
+
+async fn get_clusters(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!({ "clusters": [] })).into_response();
+    };
+    let allowed = state.user_allowed_mask(&user.user_key, &cached);
+    let signals = state
+        .db
+        .get_user_signals(&user.user_key)
+        .unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let mut pos = Vec::new();
+    for s in signals {
+        if s.disliked {
+            continue;
+        }
+        let Some(&row) = cached.track_id_to_row.get(&s.track_id) else {
+            continue;
+        };
+        if !allowed[row] {
+            continue;
+        }
+        let w = (if s.starred { 3.0 } else { 0.0 })
+            + (if s.user_rating >= 4 { 2.0 } else { 0.0 })
+            + (1.0 + s.play_count.max(0) as f32).ln();
+        if w > 0.0 {
+            let age_days = s
+                .last_played_at
+                .map(|ts| ((now - ts).max(0) as f32) / 86400.0)
+                .unwrap_or(14.0);
+            pos.push(PositiveItem {
+                track_idx: row,
+                weight: w,
+                age_days,
+            });
+        }
+    }
+
+    let clusters = ward_cluster_medoids(&cached.matrix, &pos, 6, 30.0, None).unwrap_or_default();
+    let out: Vec<serde_json::Value> = clusters
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let med = &cached.records[c.medoid_idx];
+            serde_json::json!({
+                "name": format!("Vibe Mix {}", i + 1),
+                "medoid": med,
+                "member_count": c.member_indices.len(),
+                "importance": c.importance,
+                "seed_tracks": c.member_indices.iter().take(4).map(|&m| &cached.records[m]).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    Json(serde_json::json!({ "clusters": out })).into_response()
+}
+
+#[derive(Deserialize)]
+struct RadioParams {
+    seed_id: i64,
+    #[serde(default = "default_radio_steps")]
+    steps: usize,
+    #[serde(default = "default_bpm_weight")]
+    bpm_weight: f32,
+}
+
+fn default_radio_steps() -> usize {
+    20
+}
+fn default_bpm_weight() -> f32 {
+    0.08
+}
+
+async fn get_radio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<RadioParams>,
+) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!({ "tracks": [] })).into_response();
+    };
+    let Some(&seed_row) = cached.track_id_to_row.get(&params.seed_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let allowed = state.user_allowed_mask(&user.user_key, &cached);
+    if !allowed[seed_row] {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let taste = state.compute_user_taste_scores(&user.user_key, &cached, &allowed);
+    let bpms: Vec<Option<f32>> = cached.records.iter().map(|r| r.bpm).collect();
+    let cfg = SmartRadioConfig {
+        bpm_weight: params.bpm_weight,
+        ..SmartRadioConfig::default()
+    };
+    let seq = smart_radio_sequence(
+        &cached.matrix,
+        &[seed_row],
+        params.steps.clamp(1, 100),
+        taste.as_deref(),
+        Some(&bpms),
+        Some(&allowed),
+        cfg,
+    )
+    .unwrap_or_default();
+
+    let tracks: Vec<&TrackRecord> = seq.into_iter().map(|r| &cached.records[r]).collect();
+    Json(serde_json::json!({ "tracks": tracks })).into_response()
+}
+
+async fn get_vibe_map(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!({ "points": [] })).into_response();
+    };
+    let allowed = state.user_allowed_mask(&user.user_key, &cached);
+    let points: Vec<serde_json::Value> = cached
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| allowed[*i] && r.map_x.is_some() && r.map_y.is_some())
+        .map(|(_, r)| {
+            serde_json::json!({
+                "id": r.id,
+                "title": r.title,
+                "artist": r.artist,
+                "x": r.map_x,
+                "y": r.map_y,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "points": points })).into_response()
+}
+
+#[derive(Deserialize)]
+struct DislikeRequest {
+    track_id: i64,
+    disliked: bool,
+}
+
+async fn set_dislike(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DislikeRequest>,
+) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    match state
+        .db
+        .set_disliked(&user.user_key, req.track_id, req.disliked, now)
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn list_disliked(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let ids = state.db.list_disliked(&user.user_key).unwrap_or_default();
+    Json(serde_json::json!({ "track_ids": ids })).into_response()
+}
+
+async fn list_playlists(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let list = state
+        .db
+        .list_managed_playlists(&user.user_key)
+        .unwrap_or_default();
+    Json(serde_json::json!({ "playlists": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SavePlaylistRequest {
+    #[serde(default)]
+    id: i64,
+    name: String,
+    mode: String,
+    prompt_positive: Option<String>,
+    prompt_negative: Option<String>,
+    #[serde(default = "default_taste_w")]
+    taste_weight: f32,
+    #[serde(default = "default_div_l")]
+    diversity_lambda: f32,
+    #[serde(default = "default_limit")]
+    track_limit: usize,
+    cron_expr: Option<String>,
+}
+
+fn default_taste_w() -> f32 {
+    0.5
+}
+fn default_div_l() -> f32 {
+    0.7
+}
+fn default_limit() -> usize {
+    30
+}
+
+async fn save_playlist(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SavePlaylistRequest>,
+) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    let rec = ManagedPlaylistRecord {
+        id: req.id,
+        user_key: user.user_key,
+        name: req.name,
+        server_playlist_id: None,
+        mode: req.mode,
+        prompt_positive: req.prompt_positive,
+        prompt_negative: req.prompt_negative,
+        taste_weight: req.taste_weight,
+        diversity_lambda: req.diversity_lambda,
+        track_limit: req.track_limit,
+        cron_expr: req.cron_expr,
+        last_generated_at: None,
+    };
+    match state.db.upsert_managed_playlist(&rec) {
+        Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Library-gated 30 s audio preview proxy (never exposes service credentials to browser).
+async fn proxy_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(track_id): Path<i64>,
+) -> Response {
+    proxy_media(state, headers, track_id, false).await
+}
+
+/// Library-gated cover art proxy.
+async fn proxy_cover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(track_id): Path<i64>,
+) -> Response {
+    proxy_media(state, headers, track_id, true).await
+}
+
+async fn proxy_media(
+    state: AppState,
+    headers: HeaderMap,
+    track_id: i64,
+    is_cover: bool,
+) -> Response {
+    let user = match state.require_user(&headers) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
+    match state.db.user_can_access_track(&user.user_key, track_id) {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::FORBIDDEN.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    let Some(track) = state.db.get_track_by_id(track_id).ok().flatten() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let req = match state.config.server_type {
+        ServerType::Navidrome => {
+            let (Some(u), Some(p)) = (
+                &state.config.navidrome_user,
+                &state.config.navidrome_password,
+            ) else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let endpoint = if is_cover {
+                "getCoverArt.view"
+            } else {
+                "stream.view"
+            };
+            let url = format!("{}/rest/{endpoint}", state.config.server_url);
+            state.http.get(&url).query(&[
+                ("id", track.server_item_id.as_str()),
+                ("u", u.as_str()),
+                ("p", p.as_str()),
+                ("v", "1.16.1"),
+                ("c", "undertone"),
+            ])
+        }
+        ServerType::Jellyfin => {
+            let url = if is_cover {
+                format!(
+                    "{}/Items/{}/Images/Primary",
+                    state.config.server_url, track.server_item_id
+                )
+            } else {
+                format!(
+                    "{}/Audio/{}/stream?static=true",
+                    state.config.server_url, track.server_item_id
+                )
+            };
+            state.http.get(&url).header(
+                "Authorization",
+                format!("MediaBrowser Token=\"{}\"", state.config.server_api_key),
+            )
+        }
+    };
+
+    match req.send().await {
+        Ok(upstream) if upstream.status().is_success() => {
+            let content_type = upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+            let bytes = upstream.bytes().await.unwrap_or_default();
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, content_type);
+            resp
+        }
+        _ => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PluginIngestPayload {
+    #[serde(default)]
+    tracks: Vec<TrackUpsert>,
+    #[serde(default)]
+    users: Vec<PluginUserSync>,
+}
+
+#[derive(Deserialize)]
+struct PluginUserSync {
+    user_key: String,
+    #[serde(default)]
+    library_ids: Vec<String>,
+    #[serde(default)]
+    signals: Vec<PluginSignalItem>,
+    #[serde(default)]
+    scrobbles: Vec<PluginScrobbleItem>,
+}
+
+#[derive(Deserialize)]
+struct PluginSignalItem {
+    server_item_id: String,
+    #[serde(default)]
+    play_count: i64,
+    last_played_at: Option<i64>,
+    #[serde(default)]
+    starred: bool,
+    #[serde(default)]
+    user_rating: i64,
+}
+
+#[derive(Deserialize)]
+struct PluginScrobbleItem {
+    server_item_id: String,
+    played_at: i64,
+}
+
+/// Navidrome `.ndp` plugin multi-user ingest endpoint (authenticated via `X-Plugin-Secret`).
+async fn plugin_ingest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<PluginIngestPayload>,
+) -> Response {
+    if !verify_plugin_secret(&headers, &state.config.server_api_key) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let mut id_map: HashMap<String, i64> = HashMap::new();
+    for track in &payload.tracks {
+        match state.db.upsert_track(track) {
+            Ok(id) => {
+                id_map.insert(track.server_item_id.clone(), id);
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+
+    for user in &payload.users {
+        if state
+            .db
+            .set_user_libraries(&user.user_key, &user.library_ids)
+            .is_err()
+        {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        for sig in &user.signals {
+            if let Some(&tid) = id_map.get(&sig.server_item_id) {
+                let _ = state.db.upsert_user_signal(&UserSignalUpsert {
+                    user_key: user.user_key.clone(),
+                    track_id: tid,
+                    play_count: sig.play_count,
+                    last_played_at: sig.last_played_at,
+                    skip_count: 0,
+                    last_skipped_at: None,
+                    starred: sig.starred,
+                    user_rating: sig.user_rating,
+                    updated_at: now,
+                });
+            }
+        }
+        let scrobble_pairs: Vec<(i64, i64)> = user
+            .scrobbles
+            .iter()
+            .filter_map(|sc| {
+                id_map
+                    .get(&sc.server_item_id)
+                    .map(|&tid| (tid, sc.played_at))
+            })
+            .collect();
+        if !scrobble_pairs.is_empty() {
+            let _ = state
+                .db
+                .insert_user_scrobbles(&user.user_key, &scrobble_pairs);
+        }
+    }
+
+    Json(serde_json::json!({
+        "ingested_tracks": payload.tracks.len(),
+        "ingested_users": payload.users.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PluginPlaylistsRequest {
+    user_key: String,
+    #[serde(default = "default_limit")]
+    tracks_per_mix: usize,
+}
+
+async fn plugin_generate_playlists(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PluginPlaylistsRequest>,
+) -> Response {
+    if !verify_plugin_secret(&headers, &state.config.server_api_key) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!({ "playlists": [] })).into_response();
+    };
+    let allowed = state.user_allowed_mask(&req.user_key, &cached);
+    let Some(taste) = state.compute_user_taste_scores(&req.user_key, &cached, &allowed) else {
+        return Json(serde_json::json!({ "playlists": [] })).into_response();
+    };
+
+    let candidates: Vec<(usize, f32)> = taste
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| allowed[*i])
+        .map(|(i, &s)| (i, s))
+        .collect();
+    let top_pool = top_k_from_scores(&taste, 500, Some(&allowed));
+    let _ = candidates;
+    let picked = dpp_rerank(
+        &cached.matrix,
+        &top_pool,
+        req.tracks_per_mix.clamp(1, 100),
+        2.0,
+        15,
+        None,
+        &DiversityConstraints::default(),
+    )
+    .unwrap_or_default();
+
+    let song_ids: Vec<String> = picked
+        .into_iter()
+        .map(|row| cached.records[row].server_item_id.clone())
+        .collect();
+
+    Json(serde_json::json!({
+        "playlists": [{
+            "name": "Undertone Vibe Mix",
+            "song_ids": song_ids,
+        }]
+    }))
+    .into_response()
+}
+
+// --- AudioMuse-AI 3-GET Drop-In Compatibility Shim ---
+
+#[derive(Deserialize)]
+struct AudioMuseSimilarParams {
+    item_id: String,
+    #[serde(default = "default_am_n")]
+    n: usize,
+}
+
+fn default_am_n() -> usize {
+    20
+}
+
+async fn audiomuse_similar_tracks(
+    State(state): State<AppState>,
+    Query(params): Query<AudioMuseSimilarParams>,
+) -> Response {
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!([])).into_response();
+    };
+    let Some(&row) = cached.server_id_to_row.get(&params.item_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(top) = cached
+        .matrix
+        .top_k(cached.matrix.row(row), params.n.clamp(1, 100) + 1, None)
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let out: Vec<serde_json::Value> = top
+        .into_iter()
+        .filter(|&(r, _)| r != row)
+        .take(params.n.clamp(1, 100))
+        .map(|(r, score)| {
+            let rec = &cached.records[r];
+            serde_json::json!({
+                "item_id": rec.server_item_id,
+                "title": rec.title,
+                "author": rec.artist,
+                "distance": (1.0 - score).max(0.0),
+            })
+        })
+        .collect();
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct AudioMusePathParams {
+    start_id: String,
+    end_id: String,
+    #[serde(default = "default_path_steps")]
+    steps: usize,
+}
+
+fn default_path_steps() -> usize {
+    5
+}
+
+async fn audiomuse_find_path(
+    State(state): State<AppState>,
+    Query(params): Query<AudioMusePathParams>,
+) -> Response {
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!([])).into_response();
+    };
+    let (Some(&start_row), Some(&end_row)) = (
+        cached.server_id_to_row.get(&params.start_id),
+        cached.server_id_to_row.get(&params.end_id),
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let steps = params.steps.clamp(2, 30);
+    let a = cached.matrix.row(start_row);
+    let b = cached.matrix.row(end_row);
+    let mut used = HashSet::from([start_row, end_row]);
+    let mut path = vec![cached.records[start_row].server_item_id.clone()];
+
+    for s in 1..(steps - 1) {
+        let t = s as f32 / (steps - 1) as f32;
+        let interp: Vec<f32> = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (1.0 - t) * x + t * y)
+            .collect();
+        if let Ok(top) = cached.matrix.top_k(&interp, 10, None)
+            && let Some((pick, _)) = top.into_iter().find(|(r, _)| !used.contains(r))
+        {
+            used.insert(pick);
+            path.push(cached.records[pick].server_item_id.clone());
+        }
+    }
+    path.push(cached.records[end_row].server_item_id.clone());
+    Json(serde_json::json!({ "path": path })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AudioMuseArtistParams {
+    artist: String,
+    #[serde(default = "default_am_n")]
+    n: usize,
+}
+
+async fn audiomuse_similar_artists(
+    State(state): State<AppState>,
+    Query(params): Query<AudioMuseArtistParams>,
+) -> Response {
+    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
+        return Json(serde_json::json!([])).into_response();
+    };
+    let target_lower = params.artist.trim().to_lowercase();
+    let dim = cached.matrix.dim();
+    let mut artist_vecs: HashMap<String, (Vec<f32>, usize)> = HashMap::new();
+    for (row, rec) in cached.records.iter().enumerate() {
+        let Some(ref art) = rec.artist else {
+            continue;
+        };
+        let entry = artist_vecs
+            .entry(art.clone())
+            .or_insert_with(|| (vec![0.0_f32; dim], 0));
+        for (acc, &v) in entry.0.iter_mut().zip(cached.matrix.row(row).iter()) {
+            *acc += v;
+        }
+        entry.1 += 1;
+    }
+
+    let mut target_centroid: Option<Vec<f32>> = None;
+    let mut normalized: Vec<(String, Vec<f32>)> = Vec::with_capacity(artist_vecs.len());
+    for (name, (mut sum, _)) in artist_vecs {
+        vibe_core::matrix::l2_normalize_in_place(&mut sum);
+        if name.to_lowercase() == target_lower {
+            target_centroid = Some(sum.clone());
+        }
+        normalized.push((name, sum));
+    }
+    let Some(tc) = target_centroid else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut scored: Vec<(String, f32)> = normalized
+        .into_iter()
+        .filter(|(name, _)| name.to_lowercase() != target_lower)
+        .map(|(name, v)| (name, dot(&tc, &v)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(params.n.clamp(1, 50));
+
+    let out: Vec<serde_json::Value> = scored
+        .into_iter()
+        .map(|(artist, score)| serde_json::json!({ "artist": artist, "similarity": score }))
+        .collect();
+    Json(out).into_response()
+}
+
+pub fn default_embed_dim() -> usize {
+    EMBED_DIM
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        let dir = tempdir().unwrap();
+        let cfg = SidecarConfig {
+            server_type: ServerType::Navidrome,
+            server_url: "http://127.0.0.1:4533".into(),
+            server_api_key: "plugin-secret-123".into(),
+            navidrome_user: Some("svc".into()),
+            navidrome_password: Some("pw".into()),
+            music_path_map: vec![],
+            session_secret: [9_u8; 32],
+            sync_on_start: false,
+            schedule_cron: "0 4 * * *".into(),
+            index_threads: 1,
+            data_dir: dir.keep(),
+            music_dir: std::path::PathBuf::from("/nonexistent"),
+            port: 7878,
+        };
+        let db = Database::open_in_memory().unwrap();
+        let (_tx, rx) = watch::channel(IndexProgress::default());
+        AppState {
+            config: Arc::new(cfg),
+            db,
+            embedder: None,
+            http: reqwest::Client::new(),
+            cache: Arc::new(RwLock::new(None)),
+            progress_rx: rx,
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_lan_auth_and_multi_library_proxy_isolation() {
+        let state = test_state();
+        let t_private = state
+            .db
+            .upsert_track(&TrackUpsert {
+                server_type: "navidrome".into(),
+                server_item_id: "priv-1".into(),
+                library_id: "private-lib".into(),
+                file_path: None,
+                mtime_ns: None,
+                file_size: None,
+                title: Some("Private Track".into()),
+                artist: Some("Secret".into()),
+                album: None,
+                genre: None,
+                year: None,
+                duration_sec: None,
+                bpm: Some(120.0),
+                model_version: "v1.3".into(),
+            })
+            .unwrap();
+        state
+            .db
+            .set_user_libraries("alice", &["public-lib".into()])
+            .unwrap();
+
+        let app = build_router(state.clone());
+
+        // 1. Unauthenticated /api/v1/doctor -> 401
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/v1/doctor").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated as alice -> /api/v1/doctor returns 200
+        let token = sign_session("alice", "Alice", &state.config.session_secret).unwrap();
+        let cookie = format!("undertone_session={token}");
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/doctor")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+
+        // 3. Alice requesting cover art for a track in `private-lib` -> 403 Forbidden
+        let resp3 = app
+            .oneshot(
+                Request::get(format!("/api/v1/proxy/cover/{t_private}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn plugin_ingest_and_audiomuse_similar_tracks_work() {
+        let state = test_state();
+        let app = build_router(state.clone());
+
+        let ingest_body = serde_json::json!({
+            "tracks": [
+                {
+                    "server_type": "navidrome",
+                    "server_item_id": "s1",
+                    "library_id": "lib1",
+                    "title": "Song 1",
+                    "artist": "Artist A",
+                    "bpm": 120.0,
+                    "model_version": "v1.3"
+                },
+                {
+                    "server_type": "navidrome",
+                    "server_item_id": "s2",
+                    "library_id": "lib1",
+                    "title": "Song 2",
+                    "artist": "Artist B",
+                    "bpm": 122.0,
+                    "model_version": "v1.3"
+                }
+            ],
+            "users": [
+                {
+                    "user_key": "bob",
+                    "library_ids": ["lib1"],
+                    "signals": [{ "server_item_id": "s1", "play_count": 5, "starred": true }],
+                    "scrobbles": [{ "server_item_id": "s1", "played_at": 1700000000 }]
+                }
+            ]
+        });
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/plugin/ingest")
+                    .header("x-plugin-secret", "plugin-secret-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ingest_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Save 4-d test embeddings and reload cache
+        state
+            .db
+            .save_embedding(1, &[1.0, 0.0, 0.0, 0.0], "v1.3", 100)
+            .unwrap();
+        state
+            .db
+            .save_embedding(2, &[0.9, 0.4, 0.0, 0.0], "v1.3", 100)
+            .unwrap();
+        assert_eq!(state.reload_index_cache(4).unwrap(), 2);
+
+        let sim_resp = app
+            .oneshot(
+                Request::get("/api/similar_tracks?item_id=s1&n=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sim_resp.status(), StatusCode::OK);
+    }
+}
