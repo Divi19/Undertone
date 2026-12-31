@@ -303,6 +303,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/doctor", get(doctor))
         .route("/api/v1/events/index", get(index_progress_sse))
         .route("/api/v1/sync", post(trigger_sync))
+        .route("/api/v1/admin/backup", post(admin_backup))
         // Search, Clip Search, Clusters, Radio, Vibe Map
         .route("/api/v1/search", post(search_text))
         .route(
@@ -491,6 +492,40 @@ async fn trigger_sync(State(state): State<AppState>, headers: HeaderMap) -> Resp
         })),
     )
         .into_response()
+}
+
+const BACKUP_RETENTION_COUNT: usize = 7;
+
+async fn admin_backup(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let authed = state.require_user(&headers).is_ok()
+        || verify_plugin_secret(&headers, &state.config.server_api_key);
+    if !authed {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let db = state.db.clone();
+    let backups_dir = state.config.data_dir.join("backups");
+    let res =
+        tokio::task::spawn_blocking(move || db.backup_to_dir(&backups_dir, BACKUP_RETENTION_COUNT))
+            .await;
+    match res {
+        Ok(Ok(path)) => Json(serde_json::json!({
+            "ok": true,
+            "file": path.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
+            "path": path.display().to_string(),
+            "kept": BACKUP_RETENTION_COUNT,
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("backup failed: {e}") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("backup task failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2173,5 +2208,43 @@ mod tests {
         let doc_json: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
         assert_eq!(doc_json["sidecar_version"], SIDECAR_VERSION);
         assert_eq!(doc_json["plugin_version"], "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn admin_backup_endpoint_requires_auth_and_creates_sqlite_backup() {
+        let state = test_state();
+        let app = build_router(state.clone());
+
+        // Unauthenticated -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/admin/backup")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated -> 200 and creates backup file under data_dir/backups
+        let token = sign_session("alice", "Alice", &state.config.session_secret).unwrap();
+        let resp = app
+            .oneshot(
+                Request::post("/api/v1/admin/backup")
+                    .header(header::COOKIE, format!("undertone_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], true);
+        let path = std::path::PathBuf::from(json["path"].as_str().unwrap());
+        assert!(path.exists(), "backup file should exist at {path:?}");
     }
 }

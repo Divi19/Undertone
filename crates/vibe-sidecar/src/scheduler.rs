@@ -433,6 +433,21 @@ pub fn spawn_background_tasks(state: AppState) {
                 "background scheduler armed"
             );
             tokio::time::sleep(delay).await;
+            let backup_db = sched_state.db.clone();
+            let backups_dir = sched_state.config.data_dir.join("backups");
+            match tokio::task::spawn_blocking(move || backup_db.backup_to_dir(&backups_dir, 7))
+                .await
+            {
+                Ok(Ok(path)) => {
+                    tracing::info!(path = %path.display(), "pre-sync SQLite backup created")
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(err = %e, "pre-sync SQLite backup failed; continuing sync")
+                }
+                Err(e) => {
+                    tracing::warn!(err = %e, "pre-sync SQLite backup task panicked; continuing sync")
+                }
+            }
             tracing::info!("running scheduled sync");
             match run_full_sync(&sched_state).await {
                 Ok(Some(s)) => tracing::info!(?s, "scheduled sync finished"),
