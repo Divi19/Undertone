@@ -19,9 +19,9 @@ mod wasm_exports {
         SidecarIngestPayload, SidecarPathResponse, SidecarPlaylistsResponse, SidecarScrobbleItem,
         SidecarSignalItem, SidecarSimilarItem, SidecarTrackPayload, SidecarUserSync,
         SimilarSongsByTrackRequest, SimilarSongsResponse, SongRef, SonicMatch,
-        SonicSimilarityResponse, SyncTask, build_create_playlist_query, parse_subsonic_playlists,
-        parse_subsonic_search3_songs, to_sidecar_track, to_sonic_similarity_response,
-        url_encode_basic,
+        SonicSimilarityResponse, SyncTask, build_create_playlist_query, build_tag_playlist_query,
+        parse_created_playlist_id, parse_subsonic_playlists, parse_subsonic_search3_songs,
+        to_sidecar_track, to_sonic_similarity_response, url_encode_basic,
     };
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -119,12 +119,6 @@ mod wasm_exports {
                 seen_libs: Vec::new(),
             });
         }
-        enqueue_task(&SyncTask::TriggerSidecarIndex);
-        for user in &users {
-            enqueue_task(&SyncTask::WriteUserPlaylists {
-                username: user.user_name.clone(),
-            });
-        }
         Ok(())
     }
 
@@ -180,12 +174,14 @@ mod wasm_exports {
                 let mut lib_list: Vec<String> = libs_set.into_iter().collect();
                 lib_list.sort();
 
+                let is_final_song_page = page_len < SEARCH3_PAGE_SIZE;
                 if !tracks.is_empty() || offset == 0 {
                     let payload = SidecarIngestPayload {
                         tracks,
                         users: vec![SidecarUserSync {
                             user_key: username.to_lowercase(),
                             library_ids: lib_list.clone(),
+                            replace_libraries: is_final_song_page,
                             signals,
                             scrobbles: Vec::new(),
                         }],
@@ -200,7 +196,7 @@ mod wasm_exports {
                     )?;
                 }
 
-                if page_len >= SEARCH3_PAGE_SIZE {
+                if !is_final_song_page {
                     enqueue_task(&SyncTask::SyncUserSongs {
                         username,
                         offset: offset + SEARCH3_PAGE_SIZE,
@@ -239,6 +235,7 @@ mod wasm_exports {
                         users: vec![SidecarUserSync {
                             user_key: username.to_lowercase(),
                             library_ids: library_ids.clone(),
+                            replace_libraries: false,
                             signals: Vec::new(),
                             scrobbles,
                         }],
@@ -260,6 +257,10 @@ mod wasm_exports {
                         offset: next_offset,
                         library_ids,
                     });
+                } else {
+                    // Only trigger indexing & playlist writes AFTER all song & scrobble pages finish.
+                    enqueue_task(&SyncTask::TriggerSidecarIndex);
+                    enqueue_task(&SyncTask::WriteUserPlaylists { username });
                 }
                 Ok(Json(format!("synced {n} scrobbles at offset {offset}")))
             }
@@ -304,21 +305,29 @@ mod wasm_exports {
                     url_encode_basic(&username)
                 ))
                 .unwrap_or_default();
-                let existing = parse_subsonic_playlists(&existing_json);
+                let existing = parse_subsonic_playlists(&existing_json, &username);
 
                 let mut written = 0_usize;
                 for pl in pl_resp.playlists {
                     if pl.song_ids.is_empty() {
                         continue;
                     }
-                    let q = build_create_playlist_query(
-                        &username,
-                        &pl.name,
-                        existing.get(&pl.name).map(String::as_str),
-                        &pl.song_ids,
-                    );
-                    let _ = host::subsonic_call(&format!("createPlaylist?{q}&f=json"));
-                    written += 1;
+                    let existing_id = existing.get(&pl.name).map(String::as_str);
+                    let q =
+                        build_create_playlist_query(&username, &pl.name, existing_id, &pl.song_ids);
+                    if let Ok(resp_json) =
+                        host::subsonic_call(&format!("createPlaylist?{q}&f=json"))
+                    {
+                        // Stamp `[undertone]` comment on newly created playlists so future syncs
+                        // recognize them without ever touching a user's hand-made playlist.
+                        if existing_id.is_none()
+                            && let Some(new_id) = parse_created_playlist_id(&resp_json)
+                        {
+                            let tag_q = build_tag_playlist_query(&username, &new_id);
+                            let _ = host::subsonic_call(&format!("updatePlaylist?{tag_q}&f=json"));
+                        }
+                        written += 1;
+                    }
                 }
                 Ok(Json(format!("wrote {written} playlists for {username}")))
             }
