@@ -20,8 +20,9 @@ mod wasm_exports {
         SidecarSignalItem, SidecarSimilarItem, SidecarTrackPayload, SidecarUserSync,
         SimilarSongsByTrackRequest, SimilarSongsResponse, SongRef, SonicMatch,
         SonicSimilarityResponse, SyncTask, build_create_playlist_query, build_tag_playlist_query,
-        parse_created_playlist_id, parse_subsonic_playlists, parse_subsonic_search3_songs,
-        to_sidecar_track, to_sonic_similarity_response, url_encode_basic,
+        parse_created_playlist_id, parse_retry_playlist_payload, parse_subsonic_playlists,
+        parse_subsonic_search3_songs, to_sidecar_track, to_sonic_similarity_response,
+        url_encode_basic,
     };
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -33,6 +34,8 @@ mod wasm_exports {
     const SEARCH3_PAGE_SIZE: usize = 500;
     const SCROBBLE_PAGE_SIZE: i32 = 1000;
     const MAX_SCROBBLES_PER_USER: i32 = 5000;
+    const PLAYLIST_RETRY_DELAY_SECS: i32 = 1800; // 30 minutes
+    const MAX_PLAYLIST_RETRIES: u32 = 24;
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -98,10 +101,14 @@ mod wasm_exports {
         Ok(())
     }
 
-    /// Fast (<100 ms) scheduler callback that fans out per-user sync, background indexing,
-    /// and playlist writes into Navidrome's `undertone-sync` task queue.
+    /// Fast (<100 ms) scheduler callback that either handles a deferred first-night
+    /// playlist retry or fans out per-user sync tasks into Navidrome's task queue.
     #[plugin_fn]
-    pub fn nd_scheduler_callback(_req: Json<SchedulerCallbackRequest>) -> FnResult<()> {
+    pub fn nd_scheduler_callback(req: Json<SchedulerCallbackRequest>) -> FnResult<()> {
+        if let Some((username, attempt)) = parse_retry_playlist_payload(&req.0.payload) {
+            enqueue_task(&SyncTask::WriteUserPlaylists { username, attempt });
+            return Ok(());
+        }
         let users = host::get_users().unwrap_or_default();
         if users.is_empty() {
             return Ok(());
@@ -260,7 +267,10 @@ mod wasm_exports {
                 } else {
                     // Only trigger indexing & playlist writes AFTER all song & scrobble pages finish.
                     enqueue_task(&SyncTask::TriggerSidecarIndex);
-                    enqueue_task(&SyncTask::WriteUserPlaylists { username });
+                    enqueue_task(&SyncTask::WriteUserPlaylists {
+                        username,
+                        attempt: 0,
+                    });
                 }
                 Ok(Json(format!("synced {n} scrobbles at offset {offset}")))
             }
@@ -277,7 +287,7 @@ mod wasm_exports {
                 Ok(Json("triggered async sidecar index".to_string()))
             }
 
-            SyncTask::WriteUserPlaylists { username } => {
+            SyncTask::WriteUserPlaylists { username, attempt } => {
                 let pl_req = serde_json::json!({
                     "user_key": username.to_lowercase(),
                     "tracks_per_mix": 30,
@@ -296,6 +306,19 @@ mod wasm_exports {
                 else {
                     return Ok(Json("empty playlists response".to_string()));
                 };
+                if pl_resp.status == "indexing" {
+                    if attempt < MAX_PLAYLIST_RETRIES {
+                        let next_attempt = attempt + 1;
+                        let payload = format!("retry_playlists:{username}:{next_attempt}");
+                        let sched_id = format!("undertone-pl-retry-{}", username.to_lowercase());
+                        let _ =
+                            host::schedule_one_time(PLAYLIST_RETRY_DELAY_SECS, &payload, &sched_id);
+                        return Ok(Json(format!(
+                            "indexing in progress; scheduled retry {next_attempt}/{MAX_PLAYLIST_RETRIES} in 30m"
+                        )));
+                    }
+                    return Ok(Json("indexing retry limit reached".to_string()));
+                }
                 if pl_resp.playlists.is_empty() {
                     return Ok(Json("no playlists to write".to_string()));
                 }

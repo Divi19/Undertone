@@ -123,7 +123,20 @@ pub enum SyncTask {
     TriggerSidecarIndex,
     WriteUserPlaylists {
         username: String,
+        #[serde(default)]
+        attempt: u32,
     },
+}
+
+/// Parses a one-time playlist retry scheduler payload: `"retry_playlists:<username>:<attempt>"`.
+pub fn parse_retry_playlist_payload(payload: &str) -> Option<(String, u32)> {
+    let rest = payload.strip_prefix("retry_playlists:")?;
+    let (user, att_str) = rest.rsplit_once(':')?;
+    if user.is_empty() {
+        return None;
+    }
+    let attempt = att_str.parse::<u32>().ok()?;
+    Some((user.to_string(), attempt))
 }
 
 fn default_count() -> usize {
@@ -212,6 +225,8 @@ pub struct SidecarGeneratedPlaylist {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SidecarPlaylistsResponse {
+    #[serde(default)]
+    pub status: String,
     #[serde(default)]
     pub playlists: Vec<SidecarGeneratedPlaylist>,
 }
@@ -486,5 +501,15 @@ mod tests {
             &["s1".into(), "s2".into()],
         );
         assert_eq!(q, "u=alice&name=Undertone%20Vibe%20Mix&songId=s1&songId=s2");
+    }
+
+    #[test]
+    fn parses_retry_playlist_scheduler_payload() {
+        assert_eq!(
+            parse_retry_playlist_payload("retry_playlists:alice:3"),
+            Some(("alice".to_string(), 3))
+        );
+        assert_eq!(parse_retry_playlist_payload("scheduled_sync"), None);
+        assert_eq!(parse_retry_playlist_payload("retry_playlists::1"), None);
     }
 }
