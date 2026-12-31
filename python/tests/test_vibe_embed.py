@@ -132,10 +132,12 @@ def test_audio_windowing_and_middle_clip_slicing() -> None:
 
     # 21.5s -> 2 full 10s windows (1.5s tail dropped because < 2s)
     assert len(split_windows(np.zeros(int(21.5 * sr), dtype=np.float32))) == 2
-    # 22.5s -> 3 windows (2.5s tail kept & zero-padded because >= 2s)
+    # 22.5s -> 3 windows (2.5s tail kept at actual length because >= 2s)
     wins = split_windows(np.zeros(int(22.5 * sr), dtype=np.float32))
     assert len(wins) == 3
-    assert all(w.shape == (10 * sr,) for w in wins)
+    assert wins[0].shape == (10 * sr,)
+    assert wins[1].shape == (10 * sr,)
+    assert wins[2].shape == (int(2.5 * sr),)
 
 
 def test_vibe_map_2d_and_cli_parser() -> None:

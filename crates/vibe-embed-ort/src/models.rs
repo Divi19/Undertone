@@ -10,13 +10,15 @@ use tokio::io::AsyncWriteExt;
 pub const DEFAULT_HF_REPO: &str = "Divi19/vibe-embed";
 pub const DEFAULT_MODEL_VERSION: &str = "v1.3";
 
-pub const AUDIO_INT8_REL: &str = "audio/audio_encoder_int8.onnx";
-pub const AUDIO_FP32_REL: &str = "audio/audio_encoder.onnx";
+pub const AUDIO_INT8_REL: &str = "mn20_as/audio_encoder_int8.onnx";
+pub const AUDIO_FP32_REL: &str = "mn20_as/audio_encoder.onnx";
 pub const TEXT_INT8_REL: &str = "v1.3/text/text_encoder_int8.onnx";
 pub const TEXT_INT8_DATA_REL: &str = "v1.3/text/text_encoder_int8.onnx.data";
 pub const TEXT_FP32_REL: &str = "v1.3/text/text_encoder.onnx";
 pub const TEXT_FP32_DATA_REL: &str = "v1.3/text/text_encoder.onnx.data";
-pub const TOKENIZER_REL: &str = "v1.3/text/tokenizer.json";
+pub const TOKENIZER_REL: &str = "v1.3/text/tokenizer/tokenizer.json";
+pub const TOKENIZER_CFG_REL: &str = "v1.3/text/tokenizer/tokenizer_config.json";
+pub const MODEL_CONFIG_REL: &str = "config.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
