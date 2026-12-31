@@ -53,7 +53,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install maturin pytest numpy scipy onnxruntime tokenizers huggingface-hub
-      - run: maturin develop --release
-      - run: PYTHONPATH=. pytest -v python/tests/ eval_harness/test_eval_harness.py
-      - run: PYTHONPATH=. python -m eval_harness.run_eval --synthetic
+      - run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install maturin pytest numpy scipy onnxruntime tokenizers huggingface-hub
+          maturin develop --release
+          PYTHONPATH=. pytest -v python/tests/ eval_harness/test_eval_harness.py
+          PYTHONPATH=. python -m eval_harness.run_eval --synthetic
