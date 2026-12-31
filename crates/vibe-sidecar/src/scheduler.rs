@@ -189,7 +189,7 @@ pub async fn generate_user_playlists(
             taste.as_deref(),
             neg_scores.as_deref(),
             pl.taste_weight,
-            1.2,
+            1.5,
             0.0,
         )
         .unwrap_or(p_scores);

@@ -417,6 +417,45 @@ impl Database {
         Ok(ids)
     }
 
+    pub fn add_user_libraries(&self, user_key: &str, library_ids: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        for lib in library_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO user_libraries (user_key, library_id) VALUES (?1, ?2)",
+                params![user_key, lib],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn count_user_scrobbles(&self, user_key: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cnt: usize = conn.query_row(
+            "SELECT COUNT(*) FROM user_scrobbles WHERE user_key = ?1",
+            params![user_key],
+            |r| r.get(0),
+        )?;
+        Ok(cnt)
+    }
+
+    pub fn get_track_id_by_server_id(
+        &self,
+        server_type: &str,
+        server_item_id: &str,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let id = conn
+            .query_row(
+                "SELECT id FROM tracks WHERE server_type = ?1 AND server_item_id = ?2",
+                params![server_type, server_item_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
     pub fn get_track_by_id(&self, track_id: i64) -> Result<Option<TrackRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let rec = conn

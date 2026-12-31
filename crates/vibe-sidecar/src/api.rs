@@ -953,10 +953,16 @@ struct PluginUserSync {
     user_key: String,
     #[serde(default)]
     library_ids: Vec<String>,
+    #[serde(default = "default_replace_libs")]
+    replace_libraries: bool,
     #[serde(default)]
     signals: Vec<PluginSignalItem>,
     #[serde(default)]
     scrobbles: Vec<PluginScrobbleItem>,
+}
+
+fn default_replace_libs() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -1007,15 +1013,23 @@ async fn plugin_ingest(
 
     for user in &payload.users {
         let ukey = canonical_user_key(&user.user_key);
-        if state
-            .db
-            .set_user_libraries(&ukey, &user.library_ids)
-            .is_err()
-        {
+        let lib_res = if user.replace_libraries {
+            state.db.set_user_libraries(&ukey, &user.library_ids)
+        } else {
+            state.db.add_user_libraries(&ukey, &user.library_ids)
+        };
+        if lib_res.is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         for sig in &user.signals {
-            if let Some(&tid) = id_map.get(&sig.server_item_id) {
+            let resolved_tid = id_map.get(&sig.server_item_id).copied().or_else(|| {
+                state
+                    .db
+                    .get_track_id_by_server_id("navidrome", &sig.server_item_id)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(tid) = resolved_tid {
                 let _ = state.db.upsert_user_signal(&UserSignalUpsert {
                     user_key: ukey.clone(),
                     track_id: tid,
@@ -1033,9 +1047,14 @@ async fn plugin_ingest(
             .scrobbles
             .iter()
             .filter_map(|sc| {
-                id_map
-                    .get(&sc.server_item_id)
-                    .map(|&tid| (tid, sc.played_at))
+                let tid = id_map.get(&sc.server_item_id).copied().or_else(|| {
+                    state
+                        .db
+                        .get_track_id_by_server_id("navidrome", &sc.server_item_id)
+                        .ok()
+                        .flatten()
+                })?;
+                Some((tid, sc.played_at))
             })
             .collect();
         if !scrobble_pairs.is_empty() {
@@ -1508,5 +1527,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(api_404.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn scrobble_only_ingest_resolves_db_tracks_and_preserves_mid_sync_libraries() {
+        let state = test_state();
+        let app = build_router(state.clone());
+
+        // Step 1: Ingest song s1 in lib1 (mid-sync page, replace_libraries=false)
+        let page1 = serde_json::json!({
+            "tracks": [{
+                "server_type": "navidrome",
+                "server_item_id": "s1",
+                "library_id": "lib1",
+                "title": "Song 1",
+                "model_version": ""
+            }],
+            "users": [{
+                "user_key": "Alice",
+                "library_ids": ["lib1"],
+                "replace_libraries": false
+            }]
+        });
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/plugin/ingest")
+                    .header("x-plugin-secret", "plugin-secret-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(page1.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // Step 2: Scrobble-only batch (tracks: []) + lib2 appended without revoking lib1
+        let scrobble_batch = serde_json::json!({
+            "tracks": [],
+            "users": [{
+                "user_key": "alice",
+                "library_ids": ["lib2"],
+                "replace_libraries": false,
+                "scrobbles": [
+                    { "server_item_id": "s1", "played_at": 1700000100 },
+                    { "server_item_id": "s1", "played_at": 1700000200 }
+                ]
+            }]
+        });
+        let r2 = app
+            .oneshot(
+                Request::post("/api/v1/plugin/ingest")
+                    .header("x-plugin-secret", "plugin-secret-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(scrobble_batch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        assert_eq!(state.db.count_user_scrobbles("alice").unwrap(), 2);
+        assert_eq!(
+            state.db.get_user_libraries("alice").unwrap(),
+            vec!["lib1".to_string(), "lib2".to_string()]
+        );
     }
 }

@@ -165,20 +165,18 @@ async fn fetch_remote_bytes(
     if let Some((k, v)) = auth_header {
         req = req.header(k, v);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| SidecarError::Other(format!("remote stream GET failed: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        SidecarError::Other(format!("remote stream GET failed: {}", e.without_url()))
+    })?;
     if !resp.status().is_success() {
         return Err(SidecarError::Other(format!(
             "remote stream returned HTTP {}",
             resp.status()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| SidecarError::Other(format!("remote stream read failed: {e}")))?;
+    let bytes = resp.bytes().await.map_err(|e| {
+        SidecarError::Other(format!("remote stream read failed: {}", e.without_url()))
+    })?;
     Ok(bytes.to_vec())
 }
 
