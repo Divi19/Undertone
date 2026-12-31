@@ -15,11 +15,10 @@ export function DoctorView() {
     setError(null);
     try {
       const res = await api.triggerSync();
-      const s = res.summary;
       setSyncMessage(
-        `Sync complete: ${s.cached_tracks} cached tracks` +
-          (s.vibe_map_updated ? " · Vibe Map updated" : "") +
-          (s.playlists_refreshed > 0 ? ` · ${s.playlists_refreshed} playlists refreshed` : "")
+        res.status === "already_running"
+          ? "A sync is already running in the background — watch live progress below."
+          : "Background sync started — live indexing progress will stream below."
       );
       await refresh();
     } catch (err) {

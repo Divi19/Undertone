@@ -52,5 +52,35 @@ export function rerankCandidatesClient(
   });
 
   scored.sort((a, b) => b.fused_score - a.fused_score);
-  return scored.slice(0, Math.max(1, opts.limit));
+
+  // Apply rolling artist-window diversity (max 1 track per artist in 5-track window)
+  // over the top `max(limit * 3, 40)` fused candidates so Builder results match server mixes.
+  const limit = Math.max(1, opts.limit);
+  const pool = scored.slice(0, Math.max(limit * 3, 40));
+  const picked: RankedCandidate[] = [];
+  const used = new Set<number>();
+  const artistWindow = 5;
+
+  for (const cand of pool) {
+    if (picked.length >= limit) break;
+    const art = (cand.artist ?? "").trim().toLowerCase();
+    if (art) {
+      const recent = picked.slice(-artistWindow);
+      if (recent.some((p) => (p.artist ?? "").trim().toLowerCase() === art)) {
+        continue;
+      }
+    }
+    picked.push(cand);
+    used.add(cand.track_id);
+  }
+  if (picked.length < limit) {
+    for (const cand of pool) {
+      if (picked.length >= limit) break;
+      if (!used.has(cand.track_id)) {
+        picked.push(cand);
+        used.add(cand.track_id);
+      }
+    }
+  }
+  return picked;
 }

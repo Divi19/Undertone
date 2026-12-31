@@ -29,7 +29,7 @@ pub trait AudioEmbedBackend: Send + Sync {
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<f32>, String>> + Send + 'a>>;
 
-    fn embed_bytes<'a>(
+    fn embed_full_bytes<'a>(
         &'a self,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<f32>, String>> + Send + 'a>>;
@@ -43,36 +43,42 @@ impl AudioEmbedBackend for RustVibeEmbedder {
         Box::pin(async move { self.embed_audio_file(path).await.map_err(|e| e.to_string()) })
     }
 
-    fn embed_bytes<'a>(
+    fn embed_full_bytes<'a>(
         &'a self,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<f32>, String>> + Send + 'a>> {
         Box::pin(async move {
-            self.embed_audio_clip_bytes(bytes)
+            self.embed_audio_full_bytes(bytes)
                 .await
                 .map_err(|e| e.to_string())
         })
     }
 }
 
-/// Indexes all pending tracks in `db`, updating `progress_tx` after every track.
-pub async fn run_incremental_index<B: AudioEmbedBackend>(
+/// Drains ALL pending tracks in `db` in chunks of `chunk_size` until none remain,
+/// updating `progress_tx` after every track and invoking `on_chunk_done` after each chunk
+/// so the live in-memory search index stays fresh during large library imports.
+pub async fn run_incremental_index<B, F>(
     db: &Database,
     resolver: &TrackResolver,
     backend: &B,
     model_version: &str,
-    batch_limit: usize,
+    chunk_size: usize,
     progress_tx: &watch::Sender<IndexProgress>,
-) -> Result<IndexProgress> {
-    let pending = db.pending_tracks(batch_limit)?;
-    let total = pending.len();
+    mut on_chunk_done: F,
+) -> Result<IndexProgress>
+where
+    B: AudioEmbedBackend,
+    F: FnMut(),
+{
+    let initial_pending = db.doctor_stats()?.pending_tracks;
     let started = Instant::now();
     let client = reqwest::Client::new();
 
     let mut progress = IndexProgress {
         running: true,
         processed: 0,
-        total_pending: total,
+        total_pending: initial_pending,
         succeeded: 0,
         failed: 0,
         tracks_per_sec: 0.0,
@@ -80,46 +86,65 @@ pub async fn run_incremental_index<B: AudioEmbedBackend>(
     };
     let _ = progress_tx.send(progress.clone());
 
-    for track in pending {
-        let embed_res = match resolver.resolve(&track) {
-            Some(ResolvedSource::LocalTier1(p)) => {
-                progress.path_stats.tier1_hits += 1;
-                backend.embed_file(&p).await
-            }
-            Some(ResolvedSource::LocalTier2(p)) => {
-                progress.path_stats.tier2_hits += 1;
-                backend.embed_file(&p).await
-            }
-            Some(ResolvedSource::RemoteStream { url, auth_header }) => {
-                progress.path_stats.tier3_fallbacks += 1;
-                match fetch_remote_bytes(&client, &url, auth_header).await {
-                    Ok(bytes) => backend.embed_bytes(bytes).await,
-                    Err(e) => Err(e.to_string()),
-                }
-            }
-            None => Err("no local file match and no remote stream credentials configured".into()),
-        };
-
-        match embed_res {
-            Ok(vec) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                db.save_embedding(track.id, &vec, model_version, now)?;
-                progress.succeeded += 1;
-            }
-            Err(err_msg) => {
-                tracing::warn!(track_id = track.id, err = %err_msg, "failed to embed track");
-                db.mark_embed_error(track.id, &err_msg)?;
-                progress.failed += 1;
-            }
+    let step = chunk_size.max(1);
+    loop {
+        let pending = db.pending_tracks(step)?;
+        if pending.is_empty() {
+            break;
+        }
+        if progress.processed + pending.len() > progress.total_pending {
+            progress.total_pending = progress.processed + pending.len();
         }
 
-        progress.processed += 1;
-        let elapsed = started.elapsed().as_secs_f32().max(0.001);
-        progress.tracks_per_sec = progress.processed as f32 / elapsed;
-        let _ = progress_tx.send(progress.clone());
+        for track in pending {
+            let embed_res = match resolver.resolve(&track) {
+                Some(ResolvedSource::LocalTier1(p)) => {
+                    progress.path_stats.tier1_hits += 1;
+                    backend.embed_file(&p).await
+                }
+                Some(ResolvedSource::LocalTier2(p)) => {
+                    progress.path_stats.tier2_hits += 1;
+                    backend.embed_file(&p).await
+                }
+                Some(ResolvedSource::RemoteStream {
+                    url,
+                    query,
+                    auth_header,
+                }) => {
+                    progress.path_stats.tier3_fallbacks += 1;
+                    match fetch_remote_bytes(&client, &url, &query, auth_header).await {
+                        Ok(bytes) => backend.embed_full_bytes(bytes).await,
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                None => {
+                    Err("no local file match and no remote stream credentials configured".into())
+                }
+            };
+
+            match embed_res {
+                Ok(vec) => {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    db.save_embedding(track.id, &vec, model_version, now)?;
+                    progress.succeeded += 1;
+                }
+                Err(err_msg) => {
+                    tracing::warn!(track_id = track.id, err = %err_msg, "failed to embed track");
+                    db.mark_embed_error(track.id, &err_msg)?;
+                    progress.failed += 1;
+                }
+            }
+
+            progress.processed += 1;
+            let elapsed = started.elapsed().as_secs_f32().max(0.001);
+            progress.tracks_per_sec = progress.processed as f32 / elapsed;
+            let _ = progress_tx.send(progress.clone());
+        }
+
+        on_chunk_done();
     }
 
     progress.running = false;
@@ -130,9 +155,13 @@ pub async fn run_incremental_index<B: AudioEmbedBackend>(
 async fn fetch_remote_bytes(
     client: &reqwest::Client,
     url: &str,
+    query: &[(String, String)],
     auth_header: Option<(String, String)>,
 ) -> Result<Vec<u8>> {
     let mut req = client.get(url);
+    if !query.is_empty() {
+        req = req.query(query);
+    }
     if let Some((k, v)) = auth_header {
         req = req.header(k, v);
     }
@@ -171,7 +200,7 @@ mod tests {
             Box::pin(async { Ok(vec![0.5, 0.5, 0.5, 0.5]) })
         }
 
-        fn embed_bytes<'a>(
+        fn embed_full_bytes<'a>(
             &'a self,
             _bytes: Vec<u8>,
         ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<f32>, String>> + Send + 'a>>
@@ -243,9 +272,10 @@ mod tests {
         let resolver = TrackResolver::from_config(&cfg);
         let (tx, _rx) = watch::channel(IndexProgress::default());
 
-        let final_prog = run_incremental_index(&db, &resolver, &MockEmbedder, "v1.3", 100, &tx)
-            .await
-            .unwrap();
+        let final_prog =
+            run_incremental_index(&db, &resolver, &MockEmbedder, "v1.3", 1, &tx, || {})
+                .await
+                .unwrap();
         assert_eq!(final_prog.succeeded, 1);
         assert_eq!(final_prog.failed, 1);
         assert_eq!(final_prog.path_stats.tier1_hits, 1);
