@@ -151,8 +151,11 @@ class VibeIndex:
         taste_scores: Sequence[float] | None = None,
         bpms: Sequence[float | None] | None = None,
         allowed_mask: Sequence[bool] | None = None,
+        artist_ids: Sequence[int] | None = None,
         bpm_weight: float = 0.08,
         bpm_sigma: float = 0.05,
+        artist_window: int = 5,
+        max_per_artist_in_window: int = 1,
         **kwargs: float | int,
     ) -> list[int]:
         return self._core.smart_radio_sequence(
@@ -161,8 +164,11 @@ class VibeIndex:
             list(taste_scores) if taste_scores is not None else None,
             list(bpms) if bpms is not None else None,
             list(allowed_mask) if allowed_mask is not None else None,
+            list(artist_ids) if artist_ids is not None else None,
             bpm_weight=bpm_weight,
             bpm_sigma=bpm_sigma,
+            artist_window=artist_window,
+            max_per_artist_in_window=max_per_artist_in_window,
             **kwargs,
         )
 

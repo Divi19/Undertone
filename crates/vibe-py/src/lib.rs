@@ -9,12 +9,16 @@ use pyo3::prelude::*;
 use std::collections::HashSet;
 use vibe_core::clustering::{PositiveItem, TasteCluster, score_by_medoids, ward_cluster_medoids};
 use vibe_core::diversity::{DiversityConstraints, dpp_rerank, mmr_rerank};
-use vibe_core::fusion::{filter_clip_candidates, fuse_prompt_and_taste, parse_negation_prompt};
+use vibe_core::fusion::{
+    extract_negation_terms, filter_clip_candidates, fuse_prompt_and_taste, parse_negation_prompt,
+};
 use vibe_core::hubness::{DisGalleryStats, apply_dis_text_scores, precompute_dis_stats};
 use vibe_core::kernel_ridge::{KernelRidgeConfig, KernelRidgeModel, ObservedInteraction};
 use vibe_core::matrix::EmbeddingMatrix;
 use vibe_core::projection::compute_vibe_map_2d;
-use vibe_core::radio::{SmartRadioConfig, octave_folded_bpm_bonus, smart_radio_sequence};
+use vibe_core::radio::{
+    SmartRadioConfig, octave_folded_bpm_bonus, smart_radio_sequence_with_artists,
+};
 
 fn to_py_err(err: vibe_core::CoreError) -> PyErr {
     PyValueError::new_err(err.to_string())
@@ -246,9 +250,10 @@ impl PyEmbeddingIndex {
         .map_err(to_py_err)
     }
 
-    /// Generates a Smart Radio sequence of `steps` tracks with optional BPM tie-breaker.
+    /// Generates a Smart Radio sequence of `steps` tracks with optional BPM tie-breaker
+    /// and rolling artist-window diversity capping.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (seed_history, steps, taste_scores=None, bpms=None, allowed_mask=None, beta_mom=0.25, beta_pull=0.20, anchor_ema=0.30, min_sim=0.65, max_sim=0.96, taste_weight=0.25, repulsion_weight=0.35, repulsion_window=10, bpm_weight=0.08, bpm_sigma=0.05))]
+    #[pyo3(signature = (seed_history, steps, taste_scores=None, bpms=None, allowed_mask=None, artist_ids=None, beta_mom=0.25, beta_pull=0.20, anchor_ema=0.30, min_sim=0.65, max_sim=0.96, taste_weight=0.25, repulsion_weight=0.35, repulsion_window=10, bpm_weight=0.08, bpm_sigma=0.05, artist_window=5, max_per_artist_in_window=1))]
     fn smart_radio_sequence(
         &self,
         py: Python<'_>,
@@ -257,6 +262,7 @@ impl PyEmbeddingIndex {
         taste_scores: Option<Vec<f32>>,
         bpms: Option<Vec<Option<f32>>>,
         allowed_mask: Option<Vec<bool>>,
+        artist_ids: Option<Vec<u64>>,
         beta_mom: f32,
         beta_pull: f32,
         anchor_ema: f32,
@@ -267,6 +273,8 @@ impl PyEmbeddingIndex {
         repulsion_window: usize,
         bpm_weight: f32,
         bpm_sigma: f32,
+        artist_window: usize,
+        max_per_artist_in_window: usize,
     ) -> PyResult<Vec<usize>> {
         let cfg = SmartRadioConfig {
             beta_mom,
@@ -279,14 +287,17 @@ impl PyEmbeddingIndex {
             repulsion_window,
             bpm_weight,
             bpm_sigma,
+            artist_window,
+            max_per_artist_in_window,
         };
         py.allow_threads(|| {
-            smart_radio_sequence(
+            smart_radio_sequence_with_artists(
                 &self.matrix,
                 &seed_history,
                 steps,
                 taste_scores.as_deref(),
                 bpms.as_deref(),
+                artist_ids.as_deref(),
                 allowed_mask.as_deref(),
                 cfg,
             )
@@ -344,6 +355,7 @@ fn py_apply_dis_text_scores(
         active,
         beta,
         hubness_skewness_sn10,
+        bank_size: 0,
     };
     py.allow_threads(|| apply_dis_text_scores(&raw_scores, &stats, min_skewness))
         .map_err(to_py_err)
@@ -352,6 +364,11 @@ fn py_apply_dis_text_scores(
 #[pyfunction]
 fn py_parse_negation_prompt(prompt: &str) -> (String, Vec<String>) {
     parse_negation_prompt(prompt)
+}
+
+#[pyfunction]
+fn py_extract_negation_terms(prompt: &str) -> Vec<String> {
+    extract_negation_terms(prompt)
 }
 
 #[pyfunction]
@@ -404,6 +421,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEmbeddingIndex>()?;
     m.add_function(wrap_pyfunction!(py_apply_dis_text_scores, m)?)?;
     m.add_function(wrap_pyfunction!(py_parse_negation_prompt, m)?)?;
+    m.add_function(wrap_pyfunction!(py_extract_negation_terms, m)?)?;
     m.add_function(wrap_pyfunction!(py_fuse_prompt_and_taste, m)?)?;
     m.add_function(wrap_pyfunction!(py_filter_clip_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(py_octave_folded_bpm_bonus, m)?)?;
