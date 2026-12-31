@@ -2,8 +2,9 @@
 //! bridge endpoints, library-gated media proxy, SSE progress stream, and AudioMuse 3-GET shim.
 
 use crate::auth::{
-    SessionUser, build_clear_cookie_header, build_set_cookie_header, extract_session_user,
-    sign_session, verify_media_server_credentials, verify_plugin_secret,
+    SessionUser, build_clear_cookie_header, build_set_cookie_header, canonical_user_key,
+    extract_session_user, sign_session, subsonic_auth_params, verify_media_server_credentials,
+    verify_plugin_secret,
 };
 use crate::config::{ServerType, SidecarConfig};
 use crate::db::{
@@ -20,13 +21,13 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::WatchStream;
 use vibe_core::clustering::{PositiveItem, ward_cluster_medoids};
-use vibe_core::diversity::{DiversityConstraints, dpp_rerank};
 use vibe_core::fusion::{extract_negation_terms, filter_clip_candidates};
 use vibe_core::hubness::{DisGalleryStats, MIN_DIS_BANK_SIZE, apply_dis_text_scores_checked};
 use vibe_core::kernel_ridge::{KernelRidgeConfig, KernelRidgeModel, ObservedInteraction};
@@ -54,9 +55,17 @@ pub struct AppState {
     pub cache: Arc<RwLock<Option<Arc<CachedIndex>>>>,
     pub progress_tx: watch::Sender<IndexProgress>,
     pub progress_rx: watch::Receiver<IndexProgress>,
+    pub sync_running: Arc<AtomicBool>,
+    pub last_map_count: Arc<AtomicUsize>,
 }
 
 impl AppState {
+    pub fn active_model_version(&self) -> String {
+        self.embedder
+            .as_ref()
+            .map(|e| e.model_version().to_string())
+            .unwrap_or_else(|| DEFAULT_MODEL_VERSION.to_string())
+    }
     /// Reloads all `embed_status = 'ok'` vectors from SQLite into the lock-free `Arc<CachedIndex>`.
     pub fn reload_index_cache(&self, dim: usize) -> crate::Result<usize> {
         let (records, matrix) = self.db.load_embedding_matrix(dim)?;
@@ -322,18 +331,30 @@ async fn trigger_sync(State(state): State<AppState>, headers: HeaderMap) -> Resp
     if !authed {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match crate::scheduler::run_full_sync(&state).await {
-        Ok(summary) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
+    if state.sync_running.load(Ordering::SeqCst) {
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "ok": true,
+                "status": "already_running",
+            })),
         )
-            .into_response(),
+            .into_response();
     }
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::scheduler::run_full_sync(&bg_state).await {
+            tracing::warn!(err = %e, "background sync failed");
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "ok": true,
+            "status": "started",
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -796,6 +817,7 @@ async fn save_playlist(
         Ok(u) => u,
         Err(code) => return code.into_response(),
     };
+    let user_key_for_push = user.user_key.clone();
     let rec = ManagedPlaylistRecord {
         id: req.id,
         user_key: user.user_key,
@@ -811,7 +833,18 @@ async fn save_playlist(
         last_generated_at: None,
     };
     match state.db.upsert_managed_playlist(&rec) {
-        Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
+        Ok(id) => {
+            // Immediately push saved playlist to Jellyfin in the background.
+            if state.config.server_type == ServerType::Jellyfin {
+                let bg = state.clone();
+                tokio::spawn(async move {
+                    let _ =
+                        crate::scheduler::push_jellyfin_playlists_for_user(&bg, &user_key_for_push)
+                            .await;
+                });
+            }
+            Json(serde_json::json!({ "id": id })).into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -867,13 +900,9 @@ async fn proxy_media(
                 "stream.view"
             };
             let url = format!("{}/rest/{endpoint}", state.config.server_url);
-            state.http.get(&url).query(&[
-                ("id", track.server_item_id.as_str()),
-                ("u", u.as_str()),
-                ("p", p.as_str()),
-                ("v", "1.16.1"),
-                ("c", "undertone"),
-            ])
+            let mut params = subsonic_auth_params(u, p);
+            params.push(("id".into(), track.server_item_id.clone()));
+            state.http.get(&url).query(&params)
         }
         ServerType::Jellyfin => {
             let url = if is_cover {
@@ -962,20 +991,25 @@ async fn plugin_ingest(
         .unwrap_or_default()
         .as_secs() as i64;
 
+    let active_model_ver = state.active_model_version();
     let mut id_map: HashMap<String, i64> = HashMap::new();
     for track in &payload.tracks {
-        match state.db.upsert_track(track) {
+        // Sidecar exclusively owns `model_version` so plugin syncs never trigger v2 re-index loops.
+        let mut owned_track = track.clone();
+        owned_track.model_version = active_model_ver.clone();
+        match state.db.upsert_track(&owned_track) {
             Ok(id) => {
-                id_map.insert(track.server_item_id.clone(), id);
+                id_map.insert(owned_track.server_item_id, id);
             }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 
     for user in &payload.users {
+        let ukey = canonical_user_key(&user.user_key);
         if state
             .db
-            .set_user_libraries(&user.user_key, &user.library_ids)
+            .set_user_libraries(&ukey, &user.library_ids)
             .is_err()
         {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -983,7 +1017,7 @@ async fn plugin_ingest(
         for sig in &user.signals {
             if let Some(&tid) = id_map.get(&sig.server_item_id) {
                 let _ = state.db.upsert_user_signal(&UserSignalUpsert {
-                    user_key: user.user_key.clone(),
+                    user_key: ukey.clone(),
                     track_id: tid,
                     play_count: sig.play_count,
                     last_played_at: sig.last_played_at,
@@ -1005,9 +1039,7 @@ async fn plugin_ingest(
             })
             .collect();
         if !scrobble_pairs.is_empty() {
-            let _ = state
-                .db
-                .insert_user_scrobbles(&user.user_key, &scrobble_pairs);
+            let _ = state.db.insert_user_scrobbles(&ukey, &scrobble_pairs);
         }
     }
 
@@ -1033,54 +1065,46 @@ async fn plugin_generate_playlists(
     if !verify_plugin_secret(&headers, &state.config.server_api_key) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
-        return Json(serde_json::json!({ "playlists": [] })).into_response();
-    };
-    let allowed = state.user_allowed_mask(&req.user_key, &cached);
-    let Some(taste) = state.compute_user_taste_scores(&req.user_key, &cached, &allowed) else {
-        return Json(serde_json::json!({ "playlists": [] })).into_response();
-    };
-
-    let candidates: Vec<(usize, f32)> = taste
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| allowed[*i])
-        .map(|(i, &s)| (i, s))
-        .collect();
-    let top_pool = top_k_from_scores(&taste, 500, Some(&allowed));
-    let _ = candidates;
-    let picked = dpp_rerank(
-        &cached.matrix,
-        &top_pool,
-        req.tracks_per_mix.clamp(1, 100),
-        2.0,
-        15,
-        None,
-        &DiversityConstraints::default(),
-    )
-    .unwrap_or_default();
-
-    let song_ids: Vec<String> = picked
+    let ukey = canonical_user_key(&req.user_key);
+    let generated =
+        crate::scheduler::generate_user_playlists(&state, &ukey, req.tracks_per_mix).await;
+    let playlists: Vec<serde_json::Value> = generated
         .into_iter()
-        .map(|row| cached.records[row].server_item_id.clone())
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "song_ids": p.song_ids,
+            })
+        })
         .collect();
-
-    Json(serde_json::json!({
-        "playlists": [{
-            "name": "Undertone Vibe Mix",
-            "song_ids": song_ids,
-        }]
-    }))
-    .into_response()
+    Json(serde_json::json!({ "playlists": playlists })).into_response()
 }
 
-// --- AudioMuse-AI 3-GET Drop-In Compatibility Shim ---
+// --- AudioMuse-AI 3-GET Drop-In Compatibility Shim (authenticated & library-gated) ---
+
+fn authorize_shim_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    explicit_user_key: Option<&str>,
+) -> std::result::Result<Option<String>, StatusCode> {
+    if let Ok(session_user) = state.require_user(headers) {
+        return Ok(Some(session_user.user_key));
+    }
+    if verify_plugin_secret(headers, &state.config.server_api_key) {
+        let ukey = explicit_user_key
+            .map(canonical_user_key)
+            .filter(|s| !s.is_empty());
+        return Ok(ukey);
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
 
 #[derive(Deserialize)]
 struct AudioMuseSimilarParams {
     item_id: String,
     #[serde(default = "default_am_n")]
     n: usize,
+    user_key: Option<String>,
 }
 
 fn default_am_n() -> usize {
@@ -1089,18 +1113,32 @@ fn default_am_n() -> usize {
 
 async fn audiomuse_similar_tracks(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<AudioMuseSimilarParams>,
 ) -> Response {
+    let scoped_user = match authorize_shim_request(&state, &headers, params.user_key.as_deref()) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
     let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
         return Json(serde_json::json!([])).into_response();
     };
     let Some(&row) = cached.server_id_to_row.get(&params.item_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(top) = cached
-        .matrix
-        .top_k(cached.matrix.row(row), params.n.clamp(1, 100) + 1, None)
-    else {
+    let allowed = scoped_user
+        .as_deref()
+        .map(|u| state.user_allowed_mask(u, &cached));
+    if let Some(ref mask) = allowed
+        && !mask[row]
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(top) = cached.matrix.top_k(
+        cached.matrix.row(row),
+        params.n.clamp(1, 100) + 1,
+        allowed.as_deref(),
+    ) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let out: Vec<serde_json::Value> = top
@@ -1126,6 +1164,7 @@ struct AudioMusePathParams {
     end_id: String,
     #[serde(default = "default_path_steps")]
     steps: usize,
+    user_key: Option<String>,
 }
 
 fn default_path_steps() -> usize {
@@ -1134,8 +1173,13 @@ fn default_path_steps() -> usize {
 
 async fn audiomuse_find_path(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<AudioMusePathParams>,
 ) -> Response {
+    let scoped_user = match authorize_shim_request(&state, &headers, params.user_key.as_deref()) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
     let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
         return Json(serde_json::json!([])).into_response();
     };
@@ -1145,6 +1189,14 @@ async fn audiomuse_find_path(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let allowed = scoped_user
+        .as_deref()
+        .map(|u| state.user_allowed_mask(u, &cached));
+    if let Some(ref mask) = allowed
+        && (!mask[start_row] || !mask[end_row])
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let steps = params.steps.clamp(2, 30);
     let a = cached.matrix.row(start_row);
     let b = cached.matrix.row(end_row);
@@ -1158,7 +1210,7 @@ async fn audiomuse_find_path(
             .zip(b.iter())
             .map(|(&x, &y)| (1.0 - t) * x + t * y)
             .collect();
-        if let Ok(top) = cached.matrix.top_k(&interp, 10, None)
+        if let Ok(top) = cached.matrix.top_k(&interp, 10, allowed.as_deref())
             && let Some((pick, _)) = top.into_iter().find(|(r, _)| !used.contains(r))
         {
             used.insert(pick);
@@ -1174,19 +1226,33 @@ struct AudioMuseArtistParams {
     artist: String,
     #[serde(default = "default_am_n")]
     n: usize,
+    user_key: Option<String>,
 }
 
 async fn audiomuse_similar_artists(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<AudioMuseArtistParams>,
 ) -> Response {
+    let scoped_user = match authorize_shim_request(&state, &headers, params.user_key.as_deref()) {
+        Ok(u) => u,
+        Err(code) => return code.into_response(),
+    };
     let Some(cached) = state.cache.read().expect("cache lock poisoned").clone() else {
         return Json(serde_json::json!([])).into_response();
     };
+    let allowed = scoped_user
+        .as_deref()
+        .map(|u| state.user_allowed_mask(u, &cached));
     let target_lower = params.artist.trim().to_lowercase();
     let dim = cached.matrix.dim();
     let mut artist_vecs: HashMap<String, (Vec<f32>, usize)> = HashMap::new();
     for (row, rec) in cached.records.iter().enumerate() {
+        if let Some(ref mask) = allowed
+            && !mask[row]
+        {
+            continue;
+        }
         let Some(ref art) = rec.artist else {
             continue;
         };
@@ -1266,6 +1332,8 @@ mod tests {
             cache: Arc::new(RwLock::new(None)),
             progress_tx: tx,
             progress_rx: rx,
+            sync_running: Arc::new(AtomicBool::new(false)),
+            last_map_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1394,10 +1462,24 @@ mod tests {
             .unwrap();
         assert_eq!(state.reload_index_cache(4).unwrap(), 2);
 
-        let sim_resp = app
+        // Unauthenticated /api/similar_tracks must return 401
+        let unauth_sim = app
             .clone()
             .oneshot(
                 Request::get("/api/similar_tracks?item_id=s1&n=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_sim.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated via X-Plugin-Secret + user_key succeeds
+        let sim_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/similar_tracks?item_id=s1&n=5&user_key=bob")
+                    .header("x-plugin-secret", "plugin-secret-123")
                     .body(Body::empty())
                     .unwrap(),
             )
