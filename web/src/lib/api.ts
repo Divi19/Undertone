@@ -110,12 +110,7 @@ export const api = {
   triggerSync: () =>
     apiFetch<{
       ok: boolean;
-      summary: {
-        jellyfin_synced_tracks: number;
-        cached_tracks: number;
-        vibe_map_updated: boolean;
-        playlists_refreshed: number;
-      };
+      status: "started" | "already_running";
     }>("/api/v1/sync", { method: "POST" }),
   searchText: (prompt: string, negative_prompt?: string, pool_size = 200) =>
     apiFetch<{
