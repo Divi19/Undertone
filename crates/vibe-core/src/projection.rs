@@ -181,4 +181,58 @@ mod tests {
             assert!(y.is_finite() && (-1.0..=1.0).contains(&y));
         }
     }
+
+    #[test]
+    #[ignore]
+    fn bench_vibe_map_scaling_50k() {
+        fn make_synthetic(n: usize, d: usize) -> EmbeddingMatrix {
+            let mut state = 0x1234_5678_9abc_def0_u64;
+            let mut flat = Vec::with_capacity(n * d);
+            for i in 0..n {
+                // 8 cluster centers + Gaussian-ish noise so t-SNE has real structure
+                let c = i % 8;
+                let mut sum_sq = 0.0_f32;
+                let start = flat.len();
+                for j in 0..d {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let u = ((state >> 40) as f32) / (1_u32 << 24) as f32 - 0.5;
+                    let bias = if (j % 8) == c { 0.35 } else { 0.0 };
+                    let v = u + bias;
+                    sum_sq += v * v;
+                    flat.push(v);
+                }
+                let inv = 1.0 / sum_sq.sqrt().max(1e-8);
+                for v in &mut flat[start..] {
+                    *v *= inv;
+                }
+            }
+            EmbeddingMatrix::from_flat(flat, n, d).unwrap()
+        }
+
+        for n in [5_000_usize, 20_000, 50_000] {
+            let mat = make_synthetic(n, 512);
+            let t0 = std::time::Instant::now();
+            let pca = pca_reduce(&mat, 50).unwrap();
+            let pca_s = t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            let coords = compute_vibe_map_2d(&mat, 50, 30.0, 500).unwrap();
+            let total_s = t1.elapsed().as_secs_f64();
+            assert_eq!(coords.len(), n);
+            assert!(coords.iter().all(|(x, y)| x.is_finite()
+                && y.is_finite()
+                && (-1.0..=1.0).contains(x)
+                && (-1.0..=1.0).contains(y)));
+            assert!(
+                total_s < 300.0,
+                "vibe map for N={n} took {total_s:.2}s (limit 300s)"
+            );
+            println!(
+                "N={n}: pca_50={pca_s:.2}s, full_vibe_map={total_s:.2}s (out={})",
+                coords.len()
+            );
+            drop(pca);
+        }
+    }
 }
