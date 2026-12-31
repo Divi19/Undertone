@@ -1161,6 +1161,24 @@ async fn plugin_generate_playlists(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let ukey = canonical_user_key(&req.user_key);
+
+    // First-night guard: if indexing is actively running and >10% of this user's
+    // accessible library is still pending, defer playlist generation so the plugin
+    // retries later instead of writing sparse playlists.
+    if state.sync_running.load(Ordering::SeqCst)
+        && let Ok((pending, total)) = state.db.user_pending_counts(&ukey)
+        && total > 0
+        && pending * 10 > total
+    {
+        return Json(serde_json::json!({
+            "status": "indexing",
+            "pending": pending,
+            "total": total,
+            "playlists": [],
+        }))
+        .into_response();
+    }
+
     let generated =
         crate::scheduler::generate_user_playlists(&state, &ukey, req.tracks_per_mix).await;
     let playlists: Vec<serde_json::Value> = generated
@@ -1172,7 +1190,7 @@ async fn plugin_generate_playlists(
             })
         })
         .collect();
-    Json(serde_json::json!({ "playlists": playlists })).into_response()
+    Json(serde_json::json!({ "status": "ready", "playlists": playlists })).into_response()
 }
 
 // --- AudioMuse-AI 3-GET Drop-In Compatibility Shim (authenticated & library-gated) ---
@@ -1878,5 +1896,120 @@ mod tests {
         // Invalidation clears cache entry
         state.invalidate_user_taste_cache("poweruser");
         assert!(!state.taste_cache.read().unwrap().contains_key("poweruser"));
+    }
+
+    #[tokio::test]
+    async fn plugin_playlists_returns_indexing_until_pending_below_10pct() {
+        let state = test_state();
+        state
+            .db
+            .set_user_libraries("alice", &["lib1".into()])
+            .unwrap();
+
+        // Insert 20 tracks: 17 ok, 3 pending (15% pending > 10%)
+        for i in 0..20 {
+            let tid = state
+                .db
+                .upsert_track(&TrackUpsert {
+                    server_type: "navidrome".into(),
+                    server_item_id: format!("s-{i}"),
+                    library_id: "lib1".into(),
+                    file_path: None,
+                    mtime_ns: None,
+                    file_size: None,
+                    title: Some(format!("Song {i}")),
+                    artist: Some(format!("Artist {i}")),
+                    album: None,
+                    genre: None,
+                    year: None,
+                    duration_sec: None,
+                    bpm: None,
+                    model_version: "v1.3".into(),
+                })
+                .unwrap();
+            if i < 17 {
+                let mut v = vec![0.0_f32; 4];
+                v[i % 4] = 1.0;
+                state.db.save_embedding(tid, &v, "v1.3", 100).unwrap();
+            }
+            if i < 4 {
+                state
+                    .db
+                    .upsert_user_signal(&UserSignalUpsert {
+                        user_key: "alice".into(),
+                        track_id: tid,
+                        play_count: 5,
+                        last_played_at: Some(1700000000),
+                        skip_count: 0,
+                        last_skipped_at: None,
+                        starred: true,
+                        user_rating: 5,
+                        updated_at: 1700000000,
+                    })
+                    .unwrap();
+            }
+        }
+        state.reload_index_cache(4).unwrap();
+        state.sync_running.store(true, Ordering::SeqCst);
+
+        let app = build_router(state.clone());
+
+        // 15% pending while sync_running=true -> status="indexing", playlists=[]
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/plugin/playlists")
+                    .header("x-plugin-secret", "plugin-secret-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "user_key": "alice", "tracks_per_mix": 10 })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = axum::body::to_bytes(r1.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(v1["status"], "indexing");
+        assert_eq!(v1["playlists"].as_array().unwrap().len(), 0);
+
+        // Embed 2 more tracks -> 1/20 = 5% pending (<= 10%) -> status="ready", playlists populated
+        for i in 17..19 {
+            let tid = state
+                .db
+                .get_track_id_by_server_id("navidrome", &format!("s-{i}"))
+                .unwrap()
+                .unwrap();
+            state
+                .db
+                .save_embedding(tid, &[0.5, 0.5, 0.5, 0.5], "v1.3", 100)
+                .unwrap();
+        }
+        state.reload_index_cache(4).unwrap();
+
+        let r2 = app
+            .oneshot(
+                Request::post("/api/v1/plugin/playlists")
+                    .header("x-plugin-secret", "plugin-secret-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "user_key": "alice", "tracks_per_mix": 10 })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = axum::body::to_bytes(r2.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(v2["status"], "ready");
+        assert!(!v2["playlists"].as_array().unwrap().is_empty());
     }
 }

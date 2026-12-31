@@ -678,6 +678,26 @@ impl Database {
         self.conn.lock().expect("db mutex poisoned")
     }
 
+    /// Returns `(pending_tracks, total_tracks)` scoped to `user_key`'s accessible libraries.
+    pub fn user_pending_counts(&self, user_key: &str) -> Result<(usize, usize)> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let total: usize = conn.query_row(
+            "SELECT COUNT(*) FROM tracks t
+             JOIN user_libraries ul ON ul.library_id = t.library_id
+             WHERE ul.user_key = ?1",
+            params![user_key],
+            |r| r.get(0),
+        )?;
+        let pending: usize = conn.query_row(
+            "SELECT COUNT(*) FROM tracks t
+             JOIN user_libraries ul ON ul.library_id = t.library_id
+             WHERE ul.user_key = ?1 AND t.embed_status = 'pending'",
+            params![user_key],
+            |r| r.get(0),
+        )?;
+        Ok((pending, total))
+    }
+
     pub fn doctor_stats(&self) -> Result<DoctorDbStats> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let total: usize = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
