@@ -9,6 +9,10 @@ use crate::{CoreError, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// Minimum recommended in-domain querybank size before activating QB-Norm DIS
+/// (Bogolin et al., CVPR 2022; tiny banks <256 queries add variance and hurt retrieval).
+pub const MIN_DIS_BANK_SIZE: usize = 256;
+
 /// Precomputed per-track DIS statistics (~5 bytes per track in memory/SQLite).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisGalleryStats {
@@ -20,6 +24,9 @@ pub struct DisGalleryStats {
     pub beta: f32,
     /// Measured library hubness skewness `S_N10` across the querybank.
     pub hubness_skewness_sn10: f32,
+    /// Number of queries in the bank used to compute these stats.
+    #[serde(default)]
+    pub bank_size: usize,
 }
 
 /// Precomputes QB-Norm DIS statistics (`log_z`, `active` bitmask, and `S_N10` skewness)
@@ -48,6 +55,7 @@ pub fn precompute_dis_stats(
             active: vec![false; n],
             beta,
             hubness_skewness_sn10: 0.0,
+            bank_size: m,
         });
     }
 
@@ -124,6 +132,7 @@ pub fn precompute_dis_stats(
         active,
         beta,
         hubness_skewness_sn10,
+        bank_size: m,
     })
 }
 
@@ -137,6 +146,17 @@ pub fn apply_dis_text_scores(
     stats: &DisGalleryStats,
     min_skewness: f32,
 ) -> Result<Vec<f32>> {
+    apply_dis_text_scores_checked(raw_scores, stats, min_skewness, 0)
+}
+
+/// Same as `apply_dis_text_scores`, additionally requiring `stats.bank_size >= min_bank_size`
+/// so tiny query banks cannot degrade text retrieval.
+pub fn apply_dis_text_scores_checked(
+    raw_scores: &[f32],
+    stats: &DisGalleryStats,
+    min_skewness: f32,
+    min_bank_size: usize,
+) -> Result<Vec<f32>> {
     if raw_scores.len() != stats.log_z.len() || raw_scores.len() != stats.active.len() {
         return Err(CoreError::LengthMismatch {
             context: "raw_scores vs DisGalleryStats",
@@ -144,7 +164,10 @@ pub fn apply_dis_text_scores(
             actual: raw_scores.len(),
         });
     }
-    if raw_scores.is_empty() || stats.hubness_skewness_sn10 < min_skewness {
+    if raw_scores.is_empty()
+        || stats.hubness_skewness_sn10 < min_skewness
+        || (min_bank_size > 0 && stats.bank_size < min_bank_size)
+    {
         return Ok(raw_scores.to_vec());
     }
 
