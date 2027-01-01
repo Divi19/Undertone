@@ -51,6 +51,7 @@ pub struct TrackRecord {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub genre: Option<String>,
     pub bpm: Option<f32>,
     pub qb_log_z: Option<f32>,
     pub qb_active: bool,
@@ -466,7 +467,7 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let rec = conn
             .query_row(
-                "SELECT id, server_item_id, library_id, title, artist, album, bpm, qb_log_z, qb_active, map_x, map_y
+                "SELECT id, server_item_id, library_id, title, artist, album, genre, bpm, qb_log_z, qb_active, map_x, map_y
                  FROM tracks WHERE id = ?1",
                 params![track_id],
                 |row| {
@@ -477,11 +478,12 @@ impl Database {
                         title: row.get(3)?,
                         artist: row.get(4)?,
                         album: row.get(5)?,
-                        bpm: row.get::<_, Option<f64>>(6)?.map(|v| v as f32),
-                        qb_log_z: row.get::<_, Option<f64>>(7)?.map(|v| v as f32),
-                        qb_active: row.get::<_, i64>(8)? != 0,
-                        map_x: row.get::<_, Option<f64>>(9)?.map(|v| v as f32),
-                        map_y: row.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+                        genre: row.get(6)?,
+                        bpm: row.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+                        qb_log_z: row.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+                        qb_active: row.get::<_, i64>(9)? != 0,
+                        map_x: row.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+                        map_y: row.get::<_, Option<f64>>(11)?.map(|v| v as f32),
                     })
                 },
             )
@@ -600,7 +602,7 @@ impl Database {
     ) -> Result<(Vec<TrackRecord>, EmbeddingMatrix)> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, server_item_id, library_id, title, artist, album, bpm, qb_log_z, qb_active, map_x, map_y, embedding
+            "SELECT id, server_item_id, library_id, title, artist, album, genre, bpm, qb_log_z, qb_active, map_x, map_y, embedding
              FROM tracks
              WHERE embed_status = 'ok' AND embedding IS NOT NULL AND model_version = ?1
              ORDER BY id ASC",
@@ -608,7 +610,7 @@ impl Database {
         let mut records = Vec::new();
         let mut flat = Vec::new();
         let rows = stmt.query_map(params![active_model_version], |row| {
-            let blob: Vec<u8> = row.get(11)?;
+            let blob: Vec<u8> = row.get(12)?;
             Ok((
                 TrackRecord {
                     id: row.get(0)?,
@@ -617,11 +619,12 @@ impl Database {
                     title: row.get(3)?,
                     artist: row.get(4)?,
                     album: row.get(5)?,
-                    bpm: row.get::<_, Option<f64>>(6)?.map(|v| v as f32),
-                    qb_log_z: row.get::<_, Option<f64>>(7)?.map(|v| v as f32),
-                    qb_active: row.get::<_, i64>(8)? != 0,
-                    map_x: row.get::<_, Option<f64>>(9)?.map(|v| v as f32),
-                    map_y: row.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+                    genre: row.get(6)?,
+                    bpm: row.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+                    qb_log_z: row.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+                    qb_active: row.get::<_, i64>(9)? != 0,
+                    map_x: row.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+                    map_y: row.get::<_, Option<f64>>(11)?.map(|v| v as f32),
                 },
                 blob,
             ))
