@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "vibe-embed"
-version = "1.0.0"
+version = "1.0.1"
 description = "CPU-only text-to-music retrieval, recommendation, and steerable playlist SDK powered by vibe-embed and Undertone's Rust core"
 readme = "README.md"
 license = { text = "Apache-2.0" }

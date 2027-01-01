@@ -1,7 +1,7 @@
 {
   "name": "undertone",
   "author": "Divieleisch Ranjan",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Multi-user scrobble/library sync, Vibe Mix playlist writer, and SonicSimilarity Smart Radio bridge for Undertone.",
   "website": "https://github.com/Divi19/Undertone",
   "permissions": {

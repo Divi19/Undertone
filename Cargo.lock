@@ -1964,7 +1964,7 @@ checksum = "729eb334247daa1803e0a094d0a5c55711b85571179f5ec6e53eccfdf7008958"
 
 [[package]]
 name = "navidrome-ndp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "extism-pdk",
@@ -3785,7 +3785,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibe-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bhtsne",
  "faer",
@@ -3798,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-embed-ort"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ort",
  "reqwest",
@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-py"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pyo3",
  "vibe-core",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-sidecar"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "chrono",
