@@ -75,6 +75,8 @@ export interface TrackSummary {
 
 export interface ClusterCard {
   name: string;
+  mood_label: string;
+  avg_bpm: number | null;
   medoid: TrackSummary;
   member_count: number;
   importance: number;
@@ -85,8 +87,17 @@ export interface VibeMapPoint {
   id: number;
   title: string | null;
   artist: string | null;
+  album?: string | null;
+  genre?: string | null;
+  bpm?: number | null;
   x: number;
   y: number;
+}
+
+export interface DislikedTrack {
+  id: number;
+  title: string;
+  artist: string;
 }
 
 export interface PreviewTrack {
@@ -157,7 +168,7 @@ export const api = {
   },
   clusters: () => apiFetch<{ clusters: ClusterCard[] }>("/api/v1/clusters"),
   vibeMap: () => apiFetch<{ points: VibeMapPoint[] }>("/api/v1/vibe-map"),
-  disliked: () => apiFetch<{ track_ids: number[] }>("/api/v1/feedback/disliked"),
+  disliked: () => apiFetch<{ track_ids: number[]; tracks?: DislikedTrack[] }>("/api/v1/feedback/disliked"),
   setDislike: (track_id: number, disliked: boolean) =>
     apiFetch<{ ok: boolean }>("/api/v1/feedback/dislike", {
       method: "POST",

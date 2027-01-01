@@ -831,8 +831,11 @@ async fn get_clusters(State(state): State<AppState>, headers: HeaderMap) -> Resp
         .enumerate()
         .map(|(i, c)| {
             let med = &cached.records[c.medoid_idx];
+            let (mood_label, avg_bpm) = classify_cluster_mood(&c.member_indices, &cached.records);
             serde_json::json!({
                 "name": format!("Vibe Mix {}", i + 1),
+                "mood_label": mood_label,
+                "avg_bpm": avg_bpm,
                 "medoid": med,
                 "member_count": c.member_indices.len(),
                 "importance": c.importance,
@@ -842,6 +845,77 @@ async fn get_clusters(State(state): State<AppState>, headers: HeaderMap) -> Resp
         .collect();
 
     Json(serde_json::json!({ "clusters": out })).into_response()
+}
+
+fn classify_cluster_mood(
+    member_indices: &[usize],
+    records: &[TrackRecord],
+) -> (String, Option<f32>) {
+    let mut genre_counts: HashMap<String, usize> = HashMap::new();
+    let mut bpm_sum = 0.0_f32;
+    let mut bpm_n = 0_usize;
+    for &idx in member_indices {
+        if let Some(rec) = records.get(idx) {
+            if let Some(ref g) = rec.genre {
+                let norm = g.trim().to_lowercase();
+                if !norm.is_empty() {
+                    *genre_counts.entry(norm).or_insert(0) += 1;
+                }
+            }
+            if let Some(b) = rec.bpm
+                && b.is_finite()
+            {
+                bpm_sum += b;
+                bpm_n += 1;
+            }
+        }
+    }
+    let avg_bpm = if bpm_n > 0 {
+        Some((bpm_sum / bpm_n as f32).round())
+    } else {
+        None
+    };
+    let top_genre = genre_counts
+        .into_iter()
+        .max_by_key(|(_, cnt)| *cnt)
+        .map(|(g, _)| g);
+
+    let mood = match top_genre.as_deref() {
+        Some(g) if g.contains("ambient") || g.contains("drone") || g.contains("chill") => {
+            "Calm & Atmospheric"
+        }
+        Some(g) if g.contains("jazz") || g.contains("soul") || g.contains("blues") => {
+            "Warm & Late-Night"
+        }
+        Some(g)
+            if g.contains("electronic")
+                || g.contains("techno")
+                || g.contains("house")
+                || g.contains("synth")
+                || g.contains("dance") =>
+        {
+            "Driving & Energetic"
+        }
+        Some(g) if g.contains("folk") || g.contains("acoustic") || g.contains("indie") => {
+            "Intimate & Acoustic"
+        }
+        Some(g) if g.contains("classical") || g.contains("orchestra") || g.contains("piano") => {
+            "Serene & Expressive"
+        }
+        Some(g) if g.contains("hip") || g.contains("rap") || g.contains("beat") => {
+            "Rhythmic & Grooving"
+        }
+        Some(g) if g.contains("rock") || g.contains("metal") || g.contains("punk") => {
+            "Bold & High-Energy"
+        }
+        _ => match avg_bpm {
+            Some(b) if b < 85.0 => "Slow & Atmospheric",
+            Some(b) if b < 112.0 => "Warm & Laid-Back",
+            Some(b) if b >= 112.0 => "Upbeat & Driving",
+            _ => "Balanced Mood",
+        },
+    };
+    (mood.to_string(), avg_bpm)
 }
 
 #[derive(Deserialize)]
@@ -934,6 +1008,9 @@ async fn get_vibe_map(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 "id": r.id,
                 "title": r.title,
                 "artist": r.artist,
+                "album": r.album,
+                "genre": r.genre,
+                "bpm": r.bpm,
                 "x": r.map_x,
                 "y": r.map_y,
             })
@@ -979,7 +1056,22 @@ async fn list_disliked(State(state): State<AppState>, headers: HeaderMap) -> Res
         Err(code) => return code.into_response(),
     };
     let ids = state.db.list_disliked(&user.user_key).unwrap_or_default();
-    Json(serde_json::json!({ "track_ids": ids })).into_response()
+    let tracks: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|&id| match state.db.get_track_by_id(id).ok().flatten() {
+            Some(rec) => serde_json::json!({
+                "id": id,
+                "title": rec.title.unwrap_or(rec.server_item_id),
+                "artist": rec.artist.unwrap_or_else(|| "Unknown Artist".to_string()),
+            }),
+            None => serde_json::json!({
+                "id": id,
+                "title": format!("Track #{id}"),
+                "artist": "Unknown Artist",
+            }),
+        })
+        .collect();
+    Json(serde_json::json!({ "track_ids": ids, "tracks": tracks })).into_response()
 }
 
 async fn list_playlists(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1981,6 +2073,7 @@ mod tests {
                 title: Some(format!("Track {tid}")),
                 artist: Some(format!("Artist {}", i % 50)),
                 album: None,
+                genre: None,
                 bpm: None,
                 qb_log_z: None,
                 qb_active: false,

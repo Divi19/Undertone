@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Layers, Play, RotateCcw } from "lucide-react";
+import { Radio } from "lucide-react";
 import { api, type ClusterCard, type PreviewTrack } from "../lib/api";
+import { CoverArt } from "./CoverArt";
 
 interface ClustersViewProps {
   onPreview: (track: PreviewTrack) => void;
@@ -8,116 +9,103 @@ interface ClustersViewProps {
 
 export function ClustersView({ onPreview }: ClustersViewProps) {
   const [clusters, setClusters] = useState<ClusterCard[]>([]);
-  const [disliked, setDisliked] = useState<number[]>([]);
   const [loading, setLoading] = useState(true);
 
-  async function load() {
-    setLoading(true);
-    try {
-      const [cRes, dRes] = await Promise.all([api.clusters(), api.disliked()]);
-      setClusters(cRes.clusters);
-      setDisliked(dRes.track_ids);
-    } finally {
-      setLoading(false);
-    }
-  }
-
   useEffect(() => {
-    void load();
+    setLoading(true);
+    api
+      .clusters()
+      .then((res) => setClusters(res.clusters))
+      .finally(() => setLoading(false));
   }, []);
 
-  async function undoDislike(trackId: number) {
-    await api.setDislike(trackId, false);
-    setDisliked((prev) => prev.filter((id) => id !== trackId));
-  }
-
   if (loading) {
-    return <div className="text-sm text-zinc-400">Computing PinnerSage taste clusters...</div>;
+    return (
+      <div className="space-y-6">
+        <div className="h-8 w-64 animate-pulse rounded bg-[#1a1714]" />
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+          {[0, 1, 2, 3].map((k) => (
+            <div key={k} className="h-60 animate-pulse rounded-xl border border-[#3a342e] bg-[#13110f]" />
+          ))}
+        </div>
+      </div>
+    );
   }
 
   return (
     <div className="space-y-8">
       <div>
-        <h2 className="text-lg font-semibold text-zinc-100">Taste Clusters (Daily Mixes)</h2>
-        <p className="text-xs text-zinc-400">
-          Adaptive Ward clustering separates your distinct moods so opposite genres never blur into one centroid.
+        <h1 className="text-2xl font-bold tracking-[-0.025em] text-white sm:text-[28px]">
+          Taste Clusters
+        </h1>
+        <p className="mt-1.5 text-sm text-[#c8c2ba]">
+          Distinct listening moods detected from your history so opposite styles stay separate instead of blending into one average.
         </p>
       </div>
 
       {clusters.length === 0 ? (
-        <div className="rounded-xl border border-zinc-800 bg-[#12141c] p-6 text-sm text-zinc-400">
-          No taste clusters yet. Play or star a few tracks in Navidrome/Jellyfin and run a sync.
+        <div className="rounded-xl border border-[#3a342e] bg-[#13110f] p-7 text-sm text-[#e5e0d8]">
+          No taste clusters yet. Play, star, or rate a few tracks in Navidrome or Jellyfin and run a sync.
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
           {clusters.map((c) => (
-            <div key={c.name} className="rounded-xl border border-zinc-800 bg-[#12141c] p-5">
-              <div className="mb-3 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-amber-400" />
-                  <h3 className="font-semibold text-zinc-100">{c.name}</h3>
+            <section
+              key={c.name}
+              className="overflow-hidden rounded-xl border border-[#3a342e] bg-[#13110f]"
+            >
+              <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[#3a342e] bg-[#0f0e0c] px-5 py-4">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-lg font-bold tracking-[-0.015em] text-white">{c.name}</h2>
+                  <span className="rounded-full border border-[#f97316]/50 bg-[#f97316]/15 px-2.5 py-0.5 text-xs font-semibold text-[#fb923c]">
+                    {c.mood_label || "Balanced Mood"}
+                  </span>
                 </div>
-                <span className="font-mono text-xs text-zinc-400">{c.member_count} liked seeds</span>
-              </div>
+                <div className="flex items-center gap-2 font-mono text-xs tabular-nums text-[#c8c2ba]">
+                  {c.avg_bpm && <span>~{Math.round(c.avg_bpm)} BPM ·</span>}
+                  <span>{c.member_count} seeds</span>
+                </div>
+              </header>
 
-              <div className="space-y-1.5">
+              <div className="divide-y divide-[#2f2a25]">
                 {c.seed_tracks.map((s) => (
                   <div
                     key={s.id}
-                    className="flex items-center justify-between rounded-lg bg-[#0a0b0f]/70 px-3 py-2 text-xs"
+                    className="flex items-center gap-3.5 px-5 py-3 transition-colors hover:bg-[#1c1916]"
                   >
-                    <div className="min-w-0 flex-1 pr-2">
-                      <span className="font-medium text-zinc-200">{s.title ?? s.server_item_id}</span>
-                      <span className="text-zinc-500"> · {s.artist ?? "Unknown"}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
+                    <CoverArt
+                      trackId={s.id}
+                      size="sm"
+                      onPlay={() =>
                         onPreview({
                           id: s.id,
                           title: s.title ?? s.server_item_id,
-                          artist: s.artist ?? "Unknown",
+                          artist: s.artist ?? "Unknown Artist",
                         })
                       }
-                      className="rounded p-1 text-zinc-400 hover:bg-amber-500 hover:text-zinc-950"
-                      title="Preview 30s"
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                    </button>
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-semibold text-white">
+                        {s.title ?? s.server_item_id}
+                      </div>
+                      <div className="mt-0.5 truncate text-xs text-[#c8c2ba]">
+                        {s.artist ?? "Unknown Artist"}
+                      </div>
+                    </div>
                   </div>
                 ))}
               </div>
-            </div>
+            </section>
           ))}
         </div>
       )}
 
-      <div className="rounded-xl border border-zinc-800 bg-[#12141c] p-5">
-        <h3 className="mb-2 text-sm font-semibold text-zinc-200">
-          Thumbs-Down Exclusions ({disliked.length})
-        </h3>
-        {disliked.length === 0 ? (
-          <p className="text-xs text-zinc-500">No disliked tracks yet.</p>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {disliked.map((id) => (
-              <span
-                key={id}
-                className="inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-3 py-1 font-mono text-xs text-zinc-300"
-              >
-                Track #{id}
-                <button
-                  type="button"
-                  onClick={() => void undoDislike(id)}
-                  className="text-zinc-400 hover:text-amber-400"
-                  title="Remove thumbs-down"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
+      <div className="flex items-center gap-3 rounded-xl border border-[#3a342e] bg-[#13110f] px-5 py-4 text-sm text-[#e5e0d8]">
+        <Radio className="h-4 w-4 shrink-0 text-[#f97316]" />
+        <span>
+          These mood clusters automatically power your <strong className="text-white">Undertone Vibe Mix</strong> and{" "}
+          <strong className="text-white">Undertone Rediscover</strong> playlists inside Navidrome and Jellyfin on every sync.
+        </span>
       </div>
     </div>
   );
