@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
-import { Disc3, Lock } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { api, type AuthUser } from "../lib/api";
+import { BrandMark } from "../App";
 
 interface LoginViewProps {
   onSuccess: (user: AuthUser) => void;
@@ -27,46 +28,52 @@ export function LoginView({ onSuccess }: LoginViewProps) {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#0a0b0f] px-4">
-      <div className="w-full max-w-sm rounded-2xl border border-zinc-800/80 bg-[#12141c] p-8 shadow-2xl">
-        <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
-            <Disc3 className="h-5 w-5" />
-          </div>
+    <div className="flex min-h-screen items-center justify-center bg-[#0b0a09] px-4">
+      <div className="w-full max-w-[390px] rounded-xl border border-[#3a342e] bg-[#13110f] p-8">
+        <div className="mb-7 flex items-center gap-3.5">
+          <BrandMark size={30} />
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Undertone</h1>
-            <p className="text-xs text-zinc-400">Sign in with your Navidrome or Jellyfin account</p>
+            <h1 className="text-xl font-bold tracking-[-0.03em] text-white">Undertone</h1>
+            <p className="text-sm text-[#c8c2ba]">Sign in with your Navidrome or Jellyfin account</p>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">Username</label>
+            <label htmlFor="login-username" className="mb-1.5 block text-sm font-medium text-white">
+              Username
+            </label>
             <input
+              id="login-username"
               type="text"
               required
               autoFocus
+              autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700/80 bg-[#0a0b0f] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500"
+              className="w-full rounded-lg border border-[#3a342e] bg-[#0b0a09] px-3.5 py-2.5 text-sm text-white placeholder:text-[#8e867c] transition-colors focus:border-[#f97316] focus:outline-none"
               placeholder="your_username"
             />
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">Password</label>
+            <label htmlFor="login-password" className="mb-1.5 block text-sm font-medium text-white">
+              Password
+            </label>
             <input
+              id="login-password"
               type="password"
               required
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700/80 bg-[#0a0b0f] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500"
+              className="w-full rounded-lg border border-[#3a342e] bg-[#0b0a09] px-3.5 py-2.5 text-sm text-white placeholder:text-[#8e867c] transition-colors focus:border-[#f97316] focus:outline-none"
               placeholder="••••••••"
             />
           </div>
 
           {error && (
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            <div className="rounded-lg border border-red-500/40 bg-red-500/15 px-3.5 py-2.5 text-sm text-red-200">
               {error}
             </div>
           )}
@@ -74,10 +81,10 @@ export function LoginView({ onSuccess }: LoginViewProps) {
           <button
             type="submit"
             disabled={loading}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-medium text-zinc-950 transition hover:bg-amber-400 disabled:opacity-50"
+            className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg bg-[#f97316] px-4 py-3 text-sm font-semibold text-[#0b0a09] transition-colors hover:bg-[#fb923c] disabled:opacity-50"
           >
-            <Lock className="h-4 w-4" />
-            {loading ? "Signing in..." : "Sign in"}
+            <span>{loading ? "Signing in…" : "Sign in"}</span>
+            {!loading && <ArrowRight className="h-4 w-4" />}
           </button>
         </form>
       </div>
