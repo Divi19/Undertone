@@ -36,7 +36,7 @@ Undertone plugs into **Navidrome** or **Jellyfin**, listens to every song once, 
 
 | | |
 |---|---|
-| **Music server** | Navidrome with plugin support (`.ndp` plugins), or Jellyfin |
+| **Music server** | Navidrome 0.62+ (with `.ndp` plugin support), or Jellyfin |
 | **CPU** | Any modern x86-64 or ARM64 CPU (Docker images for `linux/amd64` and `linux/arm64`) |
 | **Memory** | About 2 GB free. The search model loads when you search and unloads after 5 idle minutes |
 | **Disk** | Room for the models (downloaded once) plus a small SQLite database and its backups |
