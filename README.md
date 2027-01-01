@@ -36,7 +36,7 @@ Undertone plugs into **Navidrome** or **Jellyfin**, listens to every song once, 
 
 | | |
 |---|---|
-| **Music server** | Navidrome with plugin support (`.ndp` plugins), or Jellyfin |
+| **Music server** | Navidrome 0.62+ (with `.ndp` plugin support), or Jellyfin |
 | **CPU** | Any modern x86-64 or ARM64 CPU (Docker images for `linux/amd64` and `linux/arm64`) |
 | **Memory** | About 2 GB free. The search model loads when you search and unloads after 5 idle minutes |
 | **Disk** | Room for the models (downloaded once) plus a small SQLite database and its backups |
@@ -52,7 +52,7 @@ Download [`docker-compose.yml`](docker-compose.yml), and `undertone.ndp` from th
 
 ### 2a. Navidrome
 
-1. **Enable plugins in Navidrome** by setting `ND_PLUGINS_ENABLED=true` (or `[Plugins] Enabled = true` in `navidrome.toml`), then restart Navidrome.
+1. **Enable plugins and the Undertone agent in Navidrome** (requires Navidrome 0.62 or newer) by setting `ND_PLUGINS_ENABLED=true` and `ND_AGENTS=undertone,lastfm,deezer` (or `[Plugins] Enabled = true` and `Agents = "undertone,lastfm,deezer"` in `navidrome.toml`), then restart Navidrome. Listing `undertone` first in `ND_AGENTS` enables Undertone for Instant Mix and Similar Songs (OpenSubsonic sonic similarity does not require `ND_AGENTS`).
 2. **Install the plugin.** Copy `undertone.ndp` into Navidrome's plugins folder (by default `<Navidrome data folder>/plugins`). On Navidrome's **Plugins** page, open **undertone** and:
    - set **Undertone Sidecar URL**, for example `http://undertone:7878`
    - set **Shared Plugin Secret** to any long random string. Use the same value for `SERVER_API_KEY` below.
